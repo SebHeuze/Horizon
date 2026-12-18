@@ -600,6 +600,9 @@ class EmailConfig(BaseModel):
     subject_template: str = "Horizon Summary ({lang}) - {date}"
     theme: Dict[str, str] = Field(default_factory=dict)
 
+    # Languages delivered by email, among ai.languages. None sends them all.
+    languages: Optional[List[str]] = None
+
     # Directory where a .eml copy of every outgoing summary is written.
     # None disables the dump.
     dump_dir: Optional[str] = None
