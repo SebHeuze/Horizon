@@ -672,3 +672,30 @@ def test_malformed_tags_never_fail_the_artifact(raw, expected):
         {"title": "Title", "blocks": [], "tags": raw}
     )
     assert clean_tags(artifact.tags) == expected
+
+
+@pytest.mark.parametrize("failing, expected", [("en", {"zh"}), ("zh", None)])
+def test_only_the_first_language_is_required(monkeypatch, failing, expected):
+    item = make_item()
+    enricher = ContentEnricher(
+        SimpleNamespace(config=None), PROFILES, ["zh", "en"], tools=FakeTools()
+    )
+
+    async def no_tools(item, profile):
+        return []
+
+    async def localized(item, profile, language, tool_results, *, request_tags):
+        if language == failing:
+            raise ValueError("invalid")
+        return ContentArtifact(language=language, title="t", blocks=[], sources=[]), []
+
+    monkeypatch.setattr(enricher, "_plan_and_execute_tools", no_tools)
+    monkeypatch.setattr(enricher, "_localized_artifact", localized)
+
+    if expected is None:
+        with pytest.raises(ValueError):
+            asyncio.run(enricher._enrich_item(item))
+        assert item.processing.artifacts == {}
+    else:
+        asyncio.run(enricher._enrich_item(item))
+        assert set(item.processing.artifacts) == expected

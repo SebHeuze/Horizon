@@ -261,39 +261,61 @@ class ContentEnricher:
         for language in self.languages:
             item.processing.artifacts.pop(language, None)
         tool_results = await self._plan_and_execute_tools(item, profile)
-        sources = self._sources_from_tool_results(tool_results)
         needs_tags = not (item.processing.analysis.tags)
 
-        artifacts = {}
         for index, language in enumerate(self.languages):
-            generated = await self._generate_artifact(
-                item,
-                profile,
-                language,
-                tool_results,
-                request_tags=needs_tags and index == 0,
-            )
-            if needs_tags and generated.tags:
-                item.processing.analysis.tags = clean_tags(generated.tags)
+            try:
+                artifact, tags = await self._localized_artifact(
+                    item,
+                    profile,
+                    language,
+                    tool_results,
+                    request_tags=needs_tags and index == 0,
+                )
+            except Exception as exc:
+                # The first language is the reference digest: without it the
+                # item counts as failed. A later one must not take it down.
+                if index == 0:
+                    raise
+                logger.warning(
+                    "Could not enrich item %s in %s, keeping the other languages: %s",
+                    item.id, language, exc,
+                )
+                continue
+            if needs_tags and tags:
+                item.processing.analysis.tags = clean_tags(tags)
                 needs_tags = False
-            self._expand_request_source_refs(generated.blocks, tool_results)
-            self._validate_blocks(generated.blocks, profile, tool_results)
-            generated.title = normalize_language(generated.title, language)
-            for block in generated.blocks:
-                block.title = normalize_language(block.title, language)
-                block.content = normalize_language(block.content, language)
-            referenced = {
-                source_id
-                for block in generated.blocks
-                for source_id in block.source_refs
-            }
-            artifacts[language] = ContentArtifact(
-                language=language,
-                title=generated.title,
-                blocks=generated.blocks,
-                sources=[source for source in sources.values() if source.id in referenced],
-            )
-        item.processing.artifacts.update(artifacts)
+            item.processing.artifacts[language] = artifact
+
+    async def _localized_artifact(
+        self,
+        item: ContentItem,
+        profile: LoadedProfile,
+        language: str,
+        tool_results: list[ToolResult],
+        *,
+        request_tags: bool,
+    ) -> tuple[ContentArtifact, list[str]]:
+        """Generate and validate one language, along with any requested tags."""
+        generated = await self._generate_artifact(
+            item, profile, language, tool_results, request_tags=request_tags
+        )
+        self._expand_request_source_refs(generated.blocks, tool_results)
+        self._validate_blocks(generated.blocks, profile, tool_results)
+        for block in generated.blocks:
+            block.title = normalize_language(block.title, language)
+            block.content = normalize_language(block.content, language)
+        referenced = {
+            source_id for block in generated.blocks for source_id in block.source_refs
+        }
+        sources = self._sources_from_tool_results(tool_results)
+        artifact = ContentArtifact(
+            language=language,
+            title=normalize_language(generated.title, language),
+            blocks=generated.blocks,
+            sources=[source for source in sources.values() if source.id in referenced],
+        )
+        return artifact, generated.tags
 
     @staticmethod
     def _expand_request_source_refs(

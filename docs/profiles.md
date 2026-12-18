@@ -316,6 +316,8 @@ Tool arguments:
 - Results exclude the current URL and collapse repeated links, including
   translations and fragment/trailing-slash variants. Earlier background,
   historical callbacks, comments, and reference lists are not indexed as evidence.
+- When a day has digests in several languages, only the first `ai.languages` entry
+  is indexed; a day without it keeps whatever it has.
 - Tokenization uses Latin words and overlapping two-character Chinese tokens.
   It can match Chinese phrases without an extra segmenter, but does not infer
   synonyms or cross-language equivalence. No matching terms means no results.

@@ -358,7 +358,7 @@ class HorizonOrchestrator:
                     )
 
                 # Send email if configured
-                if self.email_manager and self.config.email and self.config.email.enabled:
+                if self._emails_language(lang):
                     self.console.print(
                         f"{self.icons['email']} Sending {lang.upper()} email summary..."
                     )
@@ -1076,7 +1076,11 @@ class HorizonOrchestrator:
             self.profiles,
             self.config.ai.languages,
             console=self.console,
-            tools=ToolRegistry(self.storage.summaries_dir, domain_age),
+            tools=ToolRegistry(
+                self.storage.summaries_dir,
+                domain_age,
+                history_language=next(iter(self.config.ai.languages), None),
+            ),
         )
         with usage_stage("enrichment"):
             result = await enricher.enrich_batch(items)
@@ -1090,6 +1094,13 @@ class HorizonOrchestrator:
             )
         self.console.print("")
         return result
+
+    def _emails_language(self, language: str) -> bool:
+        """Whether the digest in this language goes out by email."""
+        email = self.config.email
+        if not self.email_manager or not email or not email.enabled:
+            return False
+        return email.languages is None or language in email.languages
 
     async def analyze_items(self, items: List[ContentItem]) -> List[ContentItem]:
         """Analyze content items with AI.

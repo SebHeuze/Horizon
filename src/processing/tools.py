@@ -73,10 +73,11 @@ class ToolRegistry:
         self,
         summaries_dir: Path | None = None,
         domain_age: DomainAgeChecker | None = None,
+        history_language: str | None = None,
     ):
         self._tools = {
             WebSearchTool.name: WebSearchTool(domain_age),
-            HistorySearchTool.name: HistorySearchTool(summaries_dir),
+            HistorySearchTool.name: HistorySearchTool(summaries_dir, history_language),
         }
 
     @property

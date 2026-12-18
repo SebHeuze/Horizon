@@ -9,7 +9,7 @@ Horizon is configured through a `.env` file for secrets, a JSON file for runtime
 
 ## Configuration Paths
 
-`horizon`, `horizon-wizard`, `horizon-webhook`, `horizon-discover`, and `horizon-wechat` all resolve configuration and state paths the same way:
+`horizon`, `horizon-wizard`, `horizon-webhook`, `horizon-discover`, `horizon-translate`, and `horizon-wechat` all resolve configuration and state paths the same way:
 
 | Option | Effect |
 | --- | --- |
@@ -777,6 +777,7 @@ Email delivery is optional and disabled unless `email.enabled` is `true`. Horizo
 - `sender_name`: Display name shown in sent emails.
 - `subscribe_keyword` / `unsubscribe_keyword`: Keywords Horizon looks for in incoming email subjects.
 - `subject_template`: Subject line, with `{lang}` and `{date}` placeholders. Defaults to `Horizon Summary ({lang}) - {date}`.
+- `languages`: Optional email-only language filter, among `ai.languages`. Use `["en"]` to send only that digest; omit it or use `null` to send one email per language.
 - `template_dir`: Directory holding your own email templates. Defaults to `data/templates/email`. Any template missing there falls back to the built-in one, so you can override a single file.
 - `html_template` / `text_template`: Template file names inside `template_dir`. Default to `summary.html.j2` and `summary.txt.j2`.
 - `theme`: Colour overrides for the built-in template, e.g. `{"accent": "#00897b"}`. Unlisted keys keep their default.
@@ -803,6 +804,18 @@ Resend SMTP example:
 ```
 
 Set `RESEND_API_KEY` in `.env`. Recipients are loaded from `<data-dir>/subscribers.json` (`data/subscribers.json` by default).
+
+## Translating Past Digests
+
+Adding a language to `ai.languages` only affects future runs. `horizon-translate` fills in the past: for every day in `<data-dir>/summaries/`, it translates the existing digest into each configured language it is missing.
+
+```bash
+uv run horizon-translate --dry-run    # list what is missing, no AI call
+uv run horizon-translate --limit 2    # the two newest only
+uv run horizon-translate
+```
+
+Each story takes one AI call, `ai.enrichment_concurrency` at a time. Links, scores, tags and references are copied verbatim. A digest is written whole or not at all, so running the command again retries only what failed. It sends neither email nor webhook.
 
 ## Source Discovery
 

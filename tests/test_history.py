@@ -163,9 +163,9 @@ def test_loads_archive_once_for_concurrent_queries(tmp_path, monkeypatch):
     read_entries = history._read_entries
     calls = []
 
-    def record_read(directory):
+    def record_read(directory, language):
         calls.append(directory)
-        return read_entries(directory)
+        return read_entries(directory, language)
 
     monkeypatch.setattr(history, "_read_entries", record_read)
     tool = HistorySearchTool(tmp_path)
@@ -204,3 +204,19 @@ def test_registry_uses_current_item_context_instead_of_model_supplied_exclusions
 
     assert result.tool == "history_search"
     assert [entry["url"] for entry in result.results] == ["https://example.com/earlier"]
+
+
+def test_one_language_per_day_is_indexed(tmp_path):
+    (tmp_path / "horizon-2026-03-30-en.md").write_text(
+        story("Zephyr early notes", "Only in English.", url="https://example.com/z"), encoding="utf-8"
+    )
+    for language, title in (("en", "Atlas is released"), ("fr", "Atlas est disponible")):
+        (tmp_path / f"horizon-2026-04-01-{language}.md").write_text(
+            story(title, "Atlas."), encoding="utf-8"
+        )
+
+    tool = HistorySearchTool(tmp_path, "fr")
+
+    results = search(tool, "Atlas released")
+    assert [result["title"] for result in results] == ["2026-04-01 — Atlas est disponible"]
+    assert len(search(tool, "Zephyr")) == 1

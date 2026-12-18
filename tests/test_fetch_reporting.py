@@ -165,3 +165,16 @@ def test_native_run_treats_all_success_empty_as_no_content(monkeypatch) -> None:
     asyncio.run(orchestrator.run())
 
     send_failure.assert_not_awaited()
+
+
+@pytest.mark.parametrize("languages, sent", [
+    (None, ["fr", "en"]), (["fr"], ["fr"]), ([], []),
+])
+def test_email_language_filter(languages, sent) -> None:
+    orchestrator = make_orchestrator()
+    orchestrator.email_manager = object()  # type: ignore[assignment]
+    orchestrator.config = SimpleNamespace(  # type: ignore[assignment]
+        email=SimpleNamespace(enabled=True, languages=languages)
+    )
+
+    assert [lang for lang in ("fr", "en") if orchestrator._emails_language(lang)] == sent

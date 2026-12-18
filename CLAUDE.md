@@ -27,6 +27,7 @@ uv run horizon-wizard        # interactive config generator → data/config.json
 uv run horizon-mcp           # MCP stdio server
 uv run horizon-webhook       # webhook test/send CLI
 uv run horizon-discover      # search for new feeds matching discovery.topics
+uv run horizon-translate     # translate past digests into missing ai.languages
 uv run python scripts/check_mcp.py       # MCP smoke check (no network AI calls)
 ```
 

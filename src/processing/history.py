@@ -55,9 +55,29 @@ class HistoryEntry:
     terms: Counter[str]
 
 
-def _read_entries(directory: Path) -> list[HistoryEntry]:
+def _digest_files(directory: Path, language: str | None) -> list[Path]:
+    """Digest files to index, one language per day when `language` is set.
+
+    Translations of a day repeat the same stories: indexing them all would
+    skew BM25 frequencies and return titles in an arbitrary language. A day
+    that lacks the preferred language keeps whatever it has.
+    """
+    paths = sorted(directory.glob("horizon-*.md"))
+    if language is None:
+        return paths
+    by_day: dict[str, list[Path]] = {}
+    for path in paths:
+        by_day.setdefault(path.name[:len("horizon-YYYY-MM-DD")], []).append(path)
+    selected = []
+    for day, files in by_day.items():
+        preferred = [path for path in files if path.name == f"{day}-{language}.md"]
+        selected.extend(preferred or files)
+    return selected
+
+
+def _read_entries(directory: Path, language: str | None = None) -> list[HistoryEntry]:
     entries = []
-    for path in sorted(directory.glob("horizon-*.md")):
+    for path in _digest_files(directory, language):
         filename = _FILENAME.fullmatch(path.name)
         if not filename:
             continue
@@ -116,8 +136,9 @@ def _rank(entries: list[HistoryEntry], query: str) -> list[HistoryEntry]:
 class HistorySearchTool:
     name = "history_search"
 
-    def __init__(self, summaries_dir: Path | None = None):
+    def __init__(self, summaries_dir: Path | None = None, language: str | None = None):
         self.summaries_dir = summaries_dir
+        self.language = language
         self._entries: list[HistoryEntry] | None = None
         self._load_lock = asyncio.Lock()
 
@@ -139,7 +160,9 @@ class HistorySearchTool:
 
         async with self._load_lock:
             if self._entries is None:
-                self._entries = await asyncio.to_thread(_read_entries, self.summaries_dir)
+                self._entries = await asyncio.to_thread(
+                    _read_entries, self.summaries_dir, self.language
+                )
 
         today = datetime.now(timezone.utc).date()
         before = min(before, today) if before else today
