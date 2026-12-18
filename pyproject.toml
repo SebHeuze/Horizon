@@ -4,12 +4,14 @@ version = "0.1.0"
 description = "AI-driven information aggregation system for tracking academic and social trends"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = [
     "httpx>=0.27.0",
     "feedparser>=6.0.11",
     "anthropic>=0.39.0",
-    "openai>=1.54.0",
+    "openai>=1.68.0",
+    "PyJWT[crypto]>=2.10.1",
+    "filelock>=3.16.0",
     "google-genai>=0.3.0",
     "pydantic>=2.9.0",
     "python-dateutil>=2.9.0",
@@ -20,7 +22,7 @@ dependencies = [
     "beautifulsoup4>=4.12.0",
     "markdown>=3.10.2",
     "jinja2>=3.1.0",
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2",
     "opencc-python-reimplemented>=0.1.7",
     "trafilatura>=2.1.0",
     "qrcode>=7.4",
@@ -39,10 +41,14 @@ twitter = [
     "playwright>=1.40.0",
     "playwright-stealth>=1.0.0",
 ]
+litellm = [
+    "litellm>=1.97.0,<1.106.0",
+]
 [project.scripts]
 horizon = "src.main:main"
 horizon-mcp = "src.mcp.server:main"
 horizon-wizard = "src.setup.wizard:main"
+horizon-chatgpt = "src.setup.chatgpt:main"
 horizon-webhook = "src.services.webhook_cli:main"
 horizon-discover = "src.discovery.cli:main"
 horizon-translate = "src.translation.cli:main"

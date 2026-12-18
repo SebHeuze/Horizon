@@ -15,10 +15,14 @@ import httpx
 from ..ai.markdown_utils import clean_app_summary_markdown
 from ..console_icons import get_icons
 from ..models import ContentItem, WebhookConfig
+from ..ai.localization import get_labels
 from ..ai.summarizer import DailySummarizer
 from ..url_security import UnsafeURLError, safe_request, validate_http_url
+from . import feishu
 
 logger = logging.getLogger(__name__)
+
+_MAX_RESPONSE_DETAIL_CHARS = 500
 
 
 class WebhookDeliveryStatus(str, Enum):
@@ -166,41 +170,6 @@ def _isjson(s: str) -> bool:
     return s.startswith("{") or s.startswith("[")
 
 
-def _is_feishu_platform(platform: str) -> bool:
-    """Return whether platform should use Feishu/Lark card rendering."""
-    return platform.lower() in {"feishu", "lark"}
-
-
-def _text(value: str) -> dict[str, str]:
-    """Build a Feishu plain text object."""
-    return {"tag": "plain_text", "content": value}
-
-
-def _markdown(content: str) -> dict[str, str]:
-    """Build a Feishu Markdown component."""
-    return {"tag": "markdown", "content": content}
-
-
-def _collapsible_panel(title: str, content: str) -> dict[str, Any]:
-    """Build a Feishu Card JSON 2.0 collapsible panel."""
-    return {
-        "tag": "collapsible_panel",
-        "expanded": False,
-        "header": {
-            "title": _text(title),
-            "icon": {
-                "tag": "standard_icon",
-                "token": "down-small-ccm_outlined",
-                "size": "16px 16px",
-            },
-            "icon_position": "right",
-            "icon_expanded_angle": -180,
-        },
-        "border": {"color": "grey", "corner_radius": "5px"},
-        "elements": [_markdown(content)],
-    }
-
-
 def _extract_headers(headers_str: Optional[str]) -> dict:
     """Parse custom headers from a multi-line "Key: Value" string.
 
@@ -229,14 +198,30 @@ def _extract_headers(headers_str: Optional[str]) -> dict:
 
 
 def redact_url(url: str) -> str:
-    """Return a log-safe URL without query strings or fragments."""
+    """Return a log-safe URL without query strings, fragments, or known webhook tokens."""
     try:
         parts = urlsplit(url)
     except ValueError:
         return "<invalid-url>"
     if not parts.scheme or not parts.netloc:
         return "<redacted-url>"
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+    path = parts.path
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host in {"discord.com", "discordapp.com"} or host.endswith(
+        (".discord.com", ".discordapp.com")
+    ):
+        path = re.sub(
+            r"(?i)(/api/(?:v\d+/)?webhooks/\d+/)[^/]+",
+            r"\1<redacted>",
+            path,
+        )
+    elif host in {"hooks.slack.com", "hooks.slack-gov.com"} and path.lower().startswith(
+        "/services/"
+    ):
+        path = "/services/<redacted>"
+
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
 def redact_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -345,106 +330,7 @@ class WebhookNotifier:
         """Return whether this notifier should render Feishu collapsible cards."""
         platform = getattr(self.config, "platform", "generic")
         layout = getattr(self.config, "layout", "markdown")
-        return _is_feishu_platform(platform) and layout == "collapsible"
-
-    def _build_feishu_collapsible_overview(
-        self,
-        item_count: int,
-        all_items_count: int,
-        date: str,
-        lang: str,
-    ) -> str:
-        """Build a non-redundant overview for a card that already lists item panels."""
-        if lang == "zh":
-            if item_count == 0:
-                return (
-                    f"# Horizon 每日速递 - {date}\n\n"
-                    f"> 已分析 {all_items_count} 条内容，暂无达到重要性阈值的资讯。"
-                )
-            return (
-                f"# Horizon 每日速递 - {date}\n\n"
-                f"> 从 {all_items_count} 条内容中筛选出 {item_count} 条重要资讯。\n\n"
-                "点击下方新闻面板即可在飞书内展开阅读全文。"
-            )
-
-        if item_count == 0:
-            return (
-                f"# Horizon Daily - {date}\n\n"
-                f"> Analyzed {all_items_count} items, but none met the importance threshold."
-            )
-
-        return (
-            f"# Horizon Daily - {date}\n\n"
-            f"> Selected {item_count} important items from {all_items_count} fetched items.\n\n"
-            "Expand the panels below to read the full briefing inside Feishu/Lark."
-        )
-
-    def _build_feishu_collapsible_body(
-        self,
-        important_items: List[ContentItem],
-        all_items_count: int,
-        date: str,
-        lang: str,
-        summarizer: DailySummarizer,
-    ) -> dict[str, Any]:
-        """Build a single Feishu Card JSON 2.0 message with collapsed item details."""
-        overview = self._build_feishu_collapsible_overview(
-            item_count=len(important_items),
-            all_items_count=all_items_count,
-            date=date,
-            lang=lang,
-        )
-        elements: list[dict[str, Any]] = [_markdown(overview)]
-
-        view = summarizer.build_view(important_items, lang)
-        for group in view.groups:
-            elements.append(_markdown(f"## {group.name}"))
-            for view_item in group.items:
-                score_suffix = (
-                    f" ⭐️ {view_item.score}/10"
-                    if view_item.score != "?"
-                    else ""
-                )
-                panel_title = f"{view_item.index}. {view_item.title}{score_suffix}"
-                item_content = summarizer.generate_webhook_item(
-                    view_item.item,
-                    language=lang,
-                    index=view_item.index,
-                    total=view_item.group_count,
-                    title=view_item.title,
-                    score=view_item.score,
-                )
-                elements.append(
-                    _collapsible_panel(
-                        panel_title,
-                        _format_markdown_for_webhook(item_content),
-                    )
-                )
-
-        return {
-            "msg_type": "interactive",
-            "card": {
-                "schema": "2.0",
-                "config": {
-                    "wide_screen_mode": True,
-                    "update_multi": True,
-                },
-                "header": {
-                    "title": {
-                        "tag": "plain_text",
-                        "content": (
-                            f"Horizon {date} 折叠日报"
-                            if lang == "zh"
-                            else f"Horizon {date} Collapsible Daily"
-                        ),
-                    },
-                    "template": "blue",
-                },
-                "body": {
-                    "elements": elements,
-                },
-            },
-        }
+        return platform.lower() in {"feishu", "lark"} and layout == "collapsible"
 
     def build_preview(self, variables: dict) -> dict[str, Any]:
         """Build the fully rendered request for dry-run preview."""
@@ -479,30 +365,14 @@ class WebhookNotifier:
         }
 
         if self._can_use_feishu_collapsible():
-            return [
-                {
-                    **base_vars,
-                    "message_title": (
-                        f"Horizon {date} 折叠日报"
-                        if lang == "zh"
-                        else f"Horizon {date} Collapsible Daily"
-                    ),
-                    "message_kind": "collapsible",
-                    "summary": self._build_feishu_collapsible_overview(
-                        item_count=len(important_items),
-                        all_items_count=all_items_count,
-                        date=date,
-                        lang=lang,
-                    ),
-                    "_request_body_override": self._build_feishu_collapsible_body(
-                        important_items=important_items,
-                        all_items_count=all_items_count,
-                        date=date,
-                        lang=lang,
-                        summarizer=summarizer,
-                    ),
-                }
-            ]
+            message = feishu.build_collapsible_message(
+                important_items=important_items,
+                all_items_count=all_items_count,
+                date=date,
+                lang=lang,
+                summarizer=summarizer,
+            )
+            return [{**base_vars, **message}]
 
         delivery = getattr(self.config, "delivery", "summary")
         if delivery == "summary_and_items":
@@ -515,11 +385,7 @@ class WebhookNotifier:
             )
             overview_message = {
                 **base_vars,
-                "message_title": (
-                    f"Horizon {date} 总览"
-                    if lang == "zh"
-                    else f"Horizon {date} Overview"
-                ),
+                "message_title": get_labels(lang)["title_overview"].format(date=date),
                 "message_kind": "overview",
                 "summary": overview,
             }
@@ -565,9 +431,7 @@ class WebhookNotifier:
         return [
             {
                 **base_vars,
-                "message_title": (
-                    f"Horizon {date} 日报" if lang == "zh" else f"Horizon {date} Daily"
-                ),
+                "message_title": get_labels(lang)["title_daily"].format(date=date),
                 "message_kind": "summary",
                 "summary": summary,
             }
@@ -683,6 +547,8 @@ class WebhookNotifier:
             data = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return None
+        if not isinstance(data, dict):
+            return None
 
         platform = (self.config.platform or "").lower()
         check_all = platform in ("", "generic")
@@ -716,11 +582,12 @@ class WebhookNotifier:
         Slack ok=false).
         """
         status = response.status_code
-        body = response.text[:500]
 
         if 200 <= status < 300:
-            error_hint = self._check_body_error_code(body)
+            # Truncating JSON before parsing can hide a platform error.
+            error_hint = self._check_body_error_code(response.text)
             if error_hint:
+                error_hint = error_hint[:_MAX_RESPONSE_DETAIL_CHARS]
                 logger.warning(
                     "Webhook 2xx but body contains error: URL=%s, status=%d, error=%s",
                     safe_url, status, error_hint,
@@ -743,6 +610,7 @@ class WebhookNotifier:
                     status_code=status,
                 )
 
+        body = response.text[:_MAX_RESPONSE_DETAIL_CHARS]
         if 300 <= status < 400:
             location = response.headers.get("location", "")
             self.console.print(
@@ -770,7 +638,7 @@ class WebhookNotifier:
             )
         else:
             self.console.print(
-                f"[red]Webhook unexpected status={status}: {response.text[:500]}[/red]"
+                f"[red]Webhook unexpected status={status}: {body}[/red]"
             )
             logger.error("Webhook unexpected status: URL=%s, status=%d", safe_url, status)
 

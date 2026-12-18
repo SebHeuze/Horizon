@@ -1,0 +1,289 @@
+import asyncio
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from rich.console import Console
+import pytest
+
+import src.orchestrator as orchestrator_module
+from src.ai.errors import AIProviderUnavailableError
+from src.models import (
+    ClassificationResult,
+    Comment,
+    ContentAnalysis,
+    ContentItem,
+    ProcessingResult,
+    SourceType,
+)
+from src.orchestrator import HorizonOrchestrator
+from src.processing.content import render_comments
+from src.processing.deduplication import merge_content
+
+
+def make_item(
+    item_id: str,
+    score: float,
+    *,
+    content: str | None = None,
+    comments: list[Comment] | None = None,
+    source_type: SourceType = SourceType.RSS,
+) -> ContentItem:
+    return ContentItem(
+        id=item_id,
+        source_type=source_type,
+        title=f"title {item_id}",
+        url=f"https://example.com/{item_id}",
+        content=content,
+        comments=comments or [],
+        published_at=datetime.now(timezone.utc),
+        profile="tech-news",
+        processing=ProcessingResult(
+            classification=ClassificationResult(
+                profile="tech-news", method="source_override"
+            ),
+            analysis=ContentAnalysis(score=score, reason="test", summary=item_id),
+        ),
+    )
+
+
+class FakeClient:
+    def __init__(self, response: dict) -> None:
+        self.response = response
+
+    async def complete(self, **kwargs):  # type: ignore[no-untyped-def]
+        return json.dumps(self.response)
+
+
+def run_dedup(monkeypatch, items, response):  # type: ignore[no-untyped-def]
+    client = FakeClient(response)
+    monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda config: client)
+    orchestrator = HorizonOrchestrator.__new__(HorizonOrchestrator)
+    orchestrator.config = SimpleNamespace(ai=None)
+    orchestrator.console = Console(record=True)
+    return asyncio.run(orchestrator.merge_topic_duplicates(items, log=False))
+
+
+def test_primary_is_highest_score_regardless_of_model_order(monkeypatch) -> None:
+    items = [make_item("high", 9.0), make_item("low", 8.0)]
+    result = run_dedup(monkeypatch, items, {"duplicates": [[1, 0]]})
+
+    assert [item.id for item in result] == ["high"]
+
+
+def test_invalid_indices_are_ignored(monkeypatch) -> None:
+    items = [make_item(str(i), 9.0 - i) for i in range(3)]
+    response = {"duplicates": [[True, 2], [2, 99], ["1", 2], "x", [1]]}
+    result = run_dedup(monkeypatch, items, response)
+
+    assert [item.id for item in result] == ["0", "1", "2"]
+
+
+def test_overlapping_groups_are_merged_into_one_topic(monkeypatch) -> None:
+    items = [
+        make_item(str(i), 9.0 - i, content=f"article {i}") for i in range(4)
+    ]
+    response = {"duplicates": [[0, 1], [0, 2]]}
+    result = run_dedup(monkeypatch, items, response)
+
+    assert [item.id for item in result] == ["0", "3"]
+    assert "article 1" in result[0].content and "article 2" in result[0].content
+
+
+def test_duplicate_source_text_goes_into_body_while_primary_comments_stay_typed(monkeypatch) -> None:
+    primary_comment = Comment(
+        text="comment one",
+        author="reader",
+        source_type=SourceType.HACKERNEWS,
+    )
+    primary = make_item(
+        "hn",
+        9.0,
+        content="story text",
+        comments=[primary_comment],
+        source_type=SourceType.HACKERNEWS,
+    )
+    dup = make_item("rss", 8.0, content="full article text")
+    result = run_dedup(monkeypatch, [primary, dup], {"duplicates": [[0, 1]]})
+
+    assert result[0].content == "story text\n\n--- From rss ---\nfull article text"
+    assert result[0].comments == [primary_comment]
+    assert "comment one" not in result[0].content
+    assert render_comments(result[0].comments, result[0].source_type) == "[reader]: comment one"
+
+
+def test_duplicate_comments_stay_comments(monkeypatch) -> None:
+    duplicate_comment = Comment(
+        text="comment two",
+        author="reader",
+        source_type=SourceType.HACKERNEWS,
+    )
+    primary = make_item("rss", 9.0, content="article text")
+    dup = make_item(
+        "hn",
+        8.0,
+        content="story text",
+        comments=[duplicate_comment],
+        source_type=SourceType.HACKERNEWS,
+    )
+    result = run_dedup(monkeypatch, [primary, dup], {"duplicates": [[0, 1]]})
+
+    assert result[0].content == "article text\n\n--- From hackernews ---\nstory text"
+    assert result[0].comments == [duplicate_comment]
+    assert result[0].comments[0] is not duplicate_comment
+    assert render_comments(result[0].comments, result[0].source_type) == (
+        "--- From hackernews ---\n[reader]: comment two"
+    )
+    assert "comment two" not in (result[0].content or "")
+
+
+def test_comment_only_duplicate_keeps_source_label(monkeypatch) -> None:
+    duplicate_comment = Comment(
+        text="useful comment",
+        author="reader",
+        source_type=SourceType.HACKERNEWS,
+    )
+    primary = make_item("rss", 9.0, content="article")
+    dup = make_item(
+        "hn",
+        8.0,
+        content=None,
+        comments=[duplicate_comment],
+        source_type=SourceType.HACKERNEWS,
+    )
+    result = run_dedup(monkeypatch, [primary, dup], {"duplicates": [[0, 1]]})
+
+    assert result[0].content == "article"
+    assert result[0].comments == [duplicate_comment]
+    assert render_comments(result[0].comments, result[0].source_type) == (
+        "--- From hackernews ---\n[reader]: useful comment"
+    )
+
+
+def test_merging_keeps_structured_comments_from_both_sources(monkeypatch) -> None:
+    hn_comment = Comment(
+        text="HN opinion",
+        author="reader",
+        source_type=SourceType.HACKERNEWS,
+    )
+    reddit_comment = Comment(
+        text="Reddit opinion",
+        author="alice",
+        score=10,
+        source_type=SourceType.REDDIT,
+    )
+    primary = make_item(
+        "hn",
+        9.0,
+        content="story text",
+        comments=[hn_comment],
+        source_type=SourceType.HACKERNEWS,
+    )
+    dup = make_item(
+        "reddit",
+        8.0,
+        content="self text",
+        comments=[reddit_comment],
+        source_type=SourceType.REDDIT,
+    )
+
+    result = run_dedup(monkeypatch, [primary, dup], {"duplicates": [[1, 0]]})
+
+    assert result[0].id == "hn"
+    assert result[0].content == "story text\n\n--- From reddit ---\nself text"
+    assert result[0].comments == [hn_comment, reddit_comment]
+    assert render_comments(result[0].comments, result[0].source_type) == (
+        "[reader]: HN opinion\n\n"
+        "--- From reddit ---\n"
+        "[alice (10 pts)]: Reddit opinion"
+    )
+
+
+def test_comment_dedupe_uses_source_author_and_text(monkeypatch) -> None:
+    primary = make_item(
+        "primary",
+        9.0,
+        content="story",
+        source_type=SourceType.HACKERNEWS,
+        comments=[
+            Comment(
+                text="same words",
+                author="alice",
+                score=5,
+                source_type=SourceType.HACKERNEWS,
+            )
+        ],
+    )
+    same_source_dup = make_item(
+        "same-source",
+        8.0,
+        source_type=SourceType.HACKERNEWS,
+        comments=[
+            Comment(
+                text="same words",
+                author="alice",
+                score=9,
+                source_type=SourceType.HACKERNEWS,
+            )
+        ],
+    )
+    other_source_dup = make_item(
+        "other-source",
+        7.0,
+        source_type=SourceType.REDDIT,
+        comments=[
+            Comment(
+                text="same words",
+                author="alice",
+                score=8,
+                source_type=SourceType.REDDIT,
+            )
+        ],
+    )
+
+    result = run_dedup(
+        monkeypatch,
+        [primary, same_source_dup, other_source_dup],
+        {"duplicates": [[0, 1, 2]]},
+    )
+
+    assert [item.id for item in result] == ["primary"]
+    assert [(comment.source_type, comment.score) for comment in result[0].comments] == [
+        (SourceType.HACKERNEWS, 5),
+        (SourceType.REDDIT, 8),
+    ]
+
+
+def test_merging_the_same_duplicate_again_is_idempotent() -> None:
+    duplicate_comment = Comment(
+        text="comment two",
+        author="reader",
+        source_type=SourceType.HACKERNEWS,
+    )
+    primary = make_item("rss", 9.0, content="article text")
+    dup = make_item(
+        "hn",
+        8.0,
+        content="story text",
+        comments=[duplicate_comment],
+        source_type=SourceType.HACKERNEWS,
+    )
+
+    merge_content(primary, dup)
+    after_first_merge = primary.model_dump()
+    merge_content(primary, dup)
+
+    assert primary.model_dump() == after_first_merge
+    assert primary.content == "article text\n\n--- From hackernews ---\nstory text"
+    assert primary.comments == [duplicate_comment]
+
+
+def test_account_failure_stops_dedup_instead_of_continuing_pipeline(monkeypatch):
+    async def complete(**kwargs):
+        raise AIProviderUnavailableError("ChatGPT plan usage limit reached")
+
+    monkeypatch.setattr(orchestrator_module, "create_ai_client", lambda _: SimpleNamespace(complete=complete))
+    orchestrator = HorizonOrchestrator.__new__(HorizonOrchestrator)
+    orchestrator.config = SimpleNamespace(ai=None)
+    with pytest.raises(AIProviderUnavailableError):
+        asyncio.run(orchestrator.merge_topic_duplicates([make_item("one", 9), make_item("two", 8)], log=False))

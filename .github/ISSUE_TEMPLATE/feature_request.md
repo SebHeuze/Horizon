@@ -1,20 +1,28 @@
 ---
 name: Feature request
-about: Suggest an idea for this project
+about: Propose a new capability or a behavior change
 title: ''
-labels: ''
+labels: enhancement
 assignees: ''
-
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+<!--
+One request per issue. State the problem before the solution.
+Keep these headings, and write "N/A" for sections that do not apply.
+-->
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+## Problem
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+<!-- What can't you do today? Describe one concrete workflow that hurts. -->
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+## Proposed solution
+
+<!-- Desired behavior, plus any config keys, CLI flags, or profile changes involved. -->
+
+## Acceptance criteria
+
+<!-- 2-3 checks a reviewer can run to call this done. -->
+
+## Alternatives and context
+
+<!-- Optional: current workaround, how other tools solve it, related issues. -->

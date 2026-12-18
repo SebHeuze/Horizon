@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, TypeVar
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -16,19 +16,20 @@ from rich.progress import (
     TaskID,
     TextColumn,
 )
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception_type, retry_if_not_exception_type, stop_after_attempt, wait_exponential
 
 from .client import AIClient
+from .errors import AIProviderUnavailableError
 from .localization import normalize_language
 from .prompting.enrichment import (
     MAX_TOOL_REQUESTS,
+    artifact_language_suffix,
     artifact_prompt,
-    block_prompt,
     item_context,
     tool_planning_prompt,
     tool_results_text,
 )
-from .utils import parse_json_response
+from .utils import gather_ai_tasks, parse_json_response
 from ..models import ArtifactSource, ContentArtifact, ContentBlock, ContentItem
 from ..processing.profiles import LoadedProfile, ProfileBlock, ProfileRegistry
 from ..processing.tools import ToolRegistry, ToolResult
@@ -87,41 +88,12 @@ class GeneratedArtifact(BaseModel):
         lambda value: _lenient_tags(value)
     )
 
-    @model_validator(mode="after")
-    def validate_non_empty_content(self) -> "GeneratedArtifact":
-        if not self.title.strip():
-            raise ValueError("title must not be empty")
-        for block in self.blocks:
-            if not block.title.strip() or not block.content.strip():
-                raise ValueError(f"block {block.id} must not be empty")
-        return self
-
-
-class GeneratedBlock(BaseModel):
-    title: str = ""
-    block: Optional[ContentBlock] = None
-    tags: list[str] = Field(default_factory=list)
-
-    _coerce_tags = field_validator("tags", mode="before")(
-        lambda value: _lenient_tags(value)
-    )
-
-    @model_validator(mode="after")
-    def validate_non_empty_block(self) -> "GeneratedBlock":
-        if self.block and (
-            not self.block.title.strip() or not self.block.content.strip()
-        ):
-            raise ValueError(f"block {self.block.id} must not be empty")
-        return self
-
-
-class GeneratedBlockWithHeader(GeneratedBlock):
     @field_validator("title")
     @classmethod
     def validate_non_empty_title(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("must not be empty")
-        return value
+        return value.strip()
 
 
 @dataclass
@@ -160,12 +132,15 @@ class ContentEnricher:
         languages: list[str],
         console: Optional[Console] = None,
         tools: Optional[ToolRegistry] = None,
+        *,
+        concurrency: int = 1,
     ):
         self.client = ai_client
         self.profiles = profiles
         self.languages = languages
         self.console = console or Console(stderr=True)
         self.tools = tools or ToolRegistry()
+        self.concurrency = max(concurrency, 1)
         self._validate_profile_tools()
 
     def _validate_profile_tools(self) -> None:
@@ -179,11 +154,10 @@ class ContentEnricher:
                         f"{', '.join(sorted(unknown))}"
                     )
 
-    def _get_concurrency(self) -> int:
-        config = getattr(self.client, "config", None)
-        return max(getattr(config, "enrichment_concurrency", 1), 1)
-
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=2, max=10), reraise=True)
+    @retry(
+        retry=retry_if_exception_type(Exception) & retry_if_not_exception_type(AIProviderUnavailableError),
+        stop=stop_after_attempt(3), wait=wait_exponential(min=2, max=10), reraise=True,
+    )
     async def _complete(self, **kwargs: Any) -> str:
         return await self.client.complete(**kwargs)
 
@@ -219,7 +193,7 @@ class ContentEnricher:
         raise ValueError(error_message) from validation_error
 
     async def enrich_batch(self, items: list[ContentItem]) -> EnrichmentBatchResult:
-        semaphore = asyncio.Semaphore(self._get_concurrency())
+        semaphore = asyncio.Semaphore(self.concurrency)
 
         async def process(
             item: ContentItem, task_id: TaskID
@@ -227,6 +201,8 @@ class ContentEnricher:
             async with semaphore:
                 try:
                     await self._enrich_item(item)
+                except AIProviderUnavailableError:
+                    raise
                 except Exception as exc:
                     logger.error("Error enriching item %s: %s", item.id, exc)
                     return item.id, exc
@@ -243,7 +219,7 @@ class ContentEnricher:
             console=self.console,
         ) as progress:
             task_id = progress.add_task("Enriching", total=len(items))
-            outcomes = await asyncio.gather(*(process(item, task_id) for item in items))
+            outcomes = await gather_ai_tasks([process(item, task_id) for item in items])
 
         return EnrichmentBatchResult(
             succeeded_ids=[item_id for item_id, exc in outcomes if exc is None],
@@ -260,17 +236,32 @@ class ContentEnricher:
         profile = self.profiles.get(item.processing.classification.profile)
         for language in self.languages:
             item.processing.artifacts.pop(language, None)
-        tool_results = await self._plan_and_execute_tools(item, profile)
-        needs_tags = not (item.processing.analysis.tags)
+        context = item_context(item, profile, include_content=True)
+        tool_results = await self._plan_and_execute_tools(item, profile, context)
+        sources = self._sources_from_tool_results(tool_results)
 
+        # Keep the article and evidence in the user message. Only the suffix
+        # changes across languages, so providers can reuse the entire prefix.
+        system = artifact_prompt(profile)
+        prefix = context + "\n\n# Tool results\n\n" + tool_results_text(tool_results)
+
+        def validate(generated: GeneratedArtifact) -> None:
+            self._expand_request_source_refs(generated.blocks, tool_results)
+            self._validate_blocks(generated.blocks, profile, tool_results)
+
+        # The decision model scores without writing tags: ask for them once,
+        # in the first language that succeeds.
+        needs_tags = not item.processing.analysis.tags
+        artifacts = {}
         for index, language in enumerate(self.languages):
             try:
-                artifact, tags = await self._localized_artifact(
-                    item,
-                    profile,
-                    language,
-                    tool_results,
-                    request_tags=needs_tags and index == 0,
+                generated = await self._complete_model(
+                    GeneratedArtifact,
+                    system=system,
+                    user=prefix
+                    + artifact_language_suffix(language, request_tags=needs_tags),
+                    error_message="Invalid enrichment artifact",
+                    validator=validate,
                 )
             except Exception as exc:
                 # The first language is the reference digest: without it the
@@ -282,40 +273,39 @@ class ContentEnricher:
                     item.id, language, exc,
                 )
                 continue
-            if needs_tags and tags:
-                item.processing.analysis.tags = clean_tags(tags)
+            if needs_tags and generated.tags:
+                item.processing.analysis.tags = clean_tags(generated.tags)
                 needs_tags = False
-            item.processing.artifacts[language] = artifact
+            artifacts[language] = self._localized_artifact(
+                generated, profile, language, sources
+            )
+        item.processing.artifacts.update(artifacts)
 
-    async def _localized_artifact(
-        self,
-        item: ContentItem,
+    @staticmethod
+    def _localized_artifact(
+        generated: GeneratedArtifact,
         profile: LoadedProfile,
         language: str,
-        tool_results: list[ToolResult],
-        *,
-        request_tags: bool,
-    ) -> tuple[ContentArtifact, list[str]]:
-        """Generate and validate one language, along with any requested tags."""
-        generated = await self._generate_artifact(
-            item, profile, language, tool_results, request_tags=request_tags
-        )
-        self._expand_request_source_refs(generated.blocks, tool_results)
-        self._validate_blocks(generated.blocks, profile, tool_results)
-        for block in generated.blocks:
+        sources: dict[str, ArtifactSource],
+    ) -> ContentArtifact:
+        by_id = {block.id: block for block in generated.blocks}
+        blocks = []
+        referenced = set()
+        for configured in profile.definition.enrichment.blocks:
+            if configured.id not in by_id:
+                continue
+            block = by_id[configured.id]
+            block.primary = configured.primary
             block.title = normalize_language(block.title, language)
             block.content = normalize_language(block.content, language)
-        referenced = {
-            source_id for block in generated.blocks for source_id in block.source_refs
-        }
-        sources = self._sources_from_tool_results(tool_results)
-        artifact = ContentArtifact(
+            referenced.update(block.source_refs)
+            blocks.append(block)
+        return ContentArtifact(
             language=language,
             title=normalize_language(generated.title, language),
-            blocks=generated.blocks,
+            blocks=blocks,
             sources=[source for source in sources.values() if source.id in referenced],
         )
-        return artifact, generated.tags
 
     @staticmethod
     def _expand_request_source_refs(
@@ -329,6 +319,7 @@ class ContentEnricher:
                 for index, _ in enumerate(result.results, start=1)
             ]
             for result in tool_results
+            if result.results
         }
         for block in blocks:
             expanded = []
@@ -339,7 +330,7 @@ class ContentEnricher:
             block.source_refs = list(dict.fromkeys(expanded))
 
     async def _plan_and_execute_tools(
-        self, item: ContentItem, profile: LoadedProfile
+        self, item: ContentItem, profile: LoadedProfile, context: str
     ) -> list[ToolResult]:
         allowed = {
             block.id: set(block.tools)
@@ -348,23 +339,27 @@ class ContentEnricher:
         if not any(allowed.values()):
             return []
 
+        def validate_tool_plan(plan: ToolPlan) -> None:
+            for request in plan.tool_requests[:MAX_TOOL_REQUESTS]:
+                if request.block_id not in allowed:
+                    raise ValueError(f"Tool request targets unknown block: {request.block_id}")
+                if request.tool not in allowed[request.block_id]:
+                    raise ValueError(
+                        f"Tool {request.tool} is not allowed for block {request.block_id}"
+                    )
+
         plan = await self._complete_model(
             ToolPlan,
             system=tool_planning_prompt(profile.definition.enrichment.blocks),
-            user=item_context(item, profile, include_content=True),
+            user=context,
             error_message="Invalid enrichment tool plan",
+            validator=validate_tool_plan,
         )
 
         results = []
         seen = set()
         history_requested = False
         for request in plan.tool_requests[:MAX_TOOL_REQUESTS]:
-            if request.block_id not in allowed:
-                raise ValueError(f"Tool request targets unknown block: {request.block_id}")
-            if request.tool not in allowed[request.block_id]:
-                raise ValueError(
-                    f"Tool {request.tool} is not allowed for block {request.block_id}"
-                )
             if request.tool == "history_search":
                 if history_requested:
                     continue
@@ -383,144 +378,6 @@ class ContentEnricher:
                 )
             )
         return results
-
-    async def _generate_artifact(
-        self,
-        item: ContentItem,
-        profile: LoadedProfile,
-        language: str,
-        tool_results: list[ToolResult],
-        *,
-        request_tags: bool = False,
-    ) -> GeneratedArtifact:
-        configured_blocks = profile.definition.enrichment.blocks
-        result_block_ids = {result.block_id for result in tool_results}
-        base_blocks = [
-            block for block in configured_blocks if block.id not in result_block_ids
-        ]
-        title = ""
-        tags: list[str] = []
-        generated_by_id: dict[str, ContentBlock] = {}
-
-        if base_blocks:
-            required_base_ids = {
-                block.id for block in base_blocks if not block.optional
-            }
-            allowed_base_ids = {block.id for block in base_blocks}
-
-            def validate_required_blocks(generated: GeneratedArtifact) -> None:
-                generated_ids = [block.id for block in generated.blocks]
-                unknown = set(generated_ids) - allowed_base_ids
-                if unknown:
-                    raise ValueError(
-                        "unknown blocks: " + ", ".join(sorted(unknown))
-                    )
-                if len(generated_ids) != len(set(generated_ids)):
-                    raise ValueError("duplicate block IDs")
-                missing = required_base_ids - set(generated_ids)
-                if missing:
-                    raise ValueError(
-                        "missing required blocks: " + ", ".join(sorted(missing))
-                    )
-
-            generated = await self._complete_model(
-                GeneratedArtifact,
-                system=artifact_prompt(
-                    profile, language, base_blocks, request_tags=request_tags
-                ),
-                user=(
-                    item_context(item, profile, include_content=True)
-                    + "\n\n# Tool results\n\nNo tool results are available to these blocks."
-                ),
-                error_message="Invalid enrichment artifact",
-                validator=validate_required_blocks,
-            )
-            title = generated.title.strip()
-            tags = generated.tags
-            allowed_ids = {block.id for block in base_blocks}
-            configured_ids = {block.id for block in configured_blocks}
-            for generated_block in generated.blocks:
-                if generated_block.id not in allowed_ids:
-                    if generated_block.id in configured_ids:
-                        continue
-                    raise ValueError(
-                        f"Artifact contains unknown block: {generated_block.id}"
-                    )
-                if generated_block.id in generated_by_id:
-                    raise ValueError(
-                        f"Artifact contains duplicate block: {generated_block.id}"
-                    )
-                generated_by_id[generated_block.id] = generated_block
-            missing = {
-                block.id
-                for block in base_blocks
-                if not block.optional and block.id not in generated_by_id
-            }
-            if missing:
-                raise ValueError(
-                    f"Artifact is missing required blocks: {', '.join(sorted(missing))}"
-                )
-
-        for block in configured_blocks:
-            if block.id not in result_block_ids:
-                continue
-            block_results = [
-                result for result in tool_results if result.block_id == block.id
-            ]
-            response_model = GeneratedBlockWithHeader if not title else GeneratedBlock
-
-            def validate_requested_block(generated: GeneratedBlock) -> None:
-                if generated.block is None:
-                    if not block.optional:
-                        raise ValueError(f"missing required block: {block.id}")
-                    return
-                if generated.block.id != block.id:
-                    raise ValueError(
-                        f"block ID {generated.block.id} does not match {block.id}"
-                    )
-
-            generated = await self._complete_model(
-                response_model,
-                system=block_prompt(
-                    profile,
-                    language,
-                    block,
-                    include_header=not title,
-                    request_tags=request_tags and not title,
-                ),
-                user=(
-                    item_context(item, profile, include_content=True)
-                    + f"\n\n# Tool results for block `{block.id}`\n\n"
-                    + tool_results_text(block_results)
-                ),
-                error_message=f"Invalid enrichment block: {block.id}",
-                validator=validate_requested_block,
-            )
-
-            if not title:
-                title = generated.title.strip()
-                tags = generated.tags
-            if generated.block is None:
-                if not block.optional:
-                    raise ValueError(f"Artifact is missing required block: {block.id}")
-                continue
-            if generated.block.id != block.id:
-                raise ValueError(
-                    f"Artifact block {generated.block.id} does not match requested block {block.id}"
-                )
-            generated_by_id[block.id] = generated.block
-
-        if not title:
-            raise ValueError("Enrichment artifact title cannot be empty")
-        blocks = [
-            generated_by_id[block.id]
-            for block in configured_blocks
-            if block.id in generated_by_id
-        ]
-        configured_by_id = {block.id: block for block in configured_blocks}
-        for generated_block in blocks:
-            generated_block.primary = configured_by_id[generated_block.id].primary
-        return GeneratedArtifact(title=title, blocks=blocks, tags=tags)
 
     @staticmethod
     def _sources_from_tool_results(
@@ -549,7 +406,7 @@ class ContentEnricher:
         seen = set()
         for block in blocks:
             if block.id not in configured:
-                raise ValueError(f"Artifact contains unknown block: {block.id}")
+                raise ValueError(f"unknown blocks: {block.id}")
             if block.id in seen:
                 raise ValueError(f"Artifact contains duplicate block: {block.id}")
             seen.add(block.id)

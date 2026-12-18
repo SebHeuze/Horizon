@@ -1,7 +1,7 @@
 """Prompt construction for profile-driven content enrichment."""
 
 from ...models import ContentItem
-from ...processing.content import select_content, split_content
+from ...processing.content import render_comments, select_content
 from ...processing.profiles import LoadedProfile, ProfileBlock
 from ...processing.tools import ToolResult
 from .common import EVIDENCE_RULES, UNTRUSTED_INPUT_RULE
@@ -25,7 +25,26 @@ GROUNDING_RULES = f"""- Treat the source item as the primary account of what hap
 def target_language_instruction(language: str) -> str:
     if language.lower() == "zh":
         return "Simplified Chinese (language tag `zh`)"
+    if language.lower() == "ru":
+        return "Russian (language tag `ru`)"
     return f"language `{language}`"
+
+
+def artifact_language_suffix(language: str, *, request_tags: bool = False) -> str:
+    """Per-language tail of the user message; the shared prefix stays cacheable.
+
+    Tags are asked for here, not in the system prompt, so the system prompt and
+    the evidence stay byte-identical across languages.
+    """
+    suffix = (
+        "\n\n# Target language\n\n"
+        f"Write the complete artifact in {target_language_instruction(language)}."
+    )
+    if request_tags:
+        suffix += (
+            f"\n\n# Tags\n\nAdd a top-level `tags` array to the JSON. {TAGS_INSTRUCTION}"
+        )
+    return suffix
 
 
 def tool_planning_prompt(blocks: list[ProfileBlock]) -> str:
@@ -64,88 +83,28 @@ Return valid JSON only. Request no more than {MAX_TOOL_REQUESTS} calls:
 Return {{"tool_requests": []}} when the supplied content is sufficient."""
 
 
-def block_prompt(
-    profile: LoadedProfile,
-    language: str,
-    block: ProfileBlock,
-    *,
-    include_header: bool,
-    request_tags: bool = False,
-) -> str:
-    header_instruction = (
-        "Set `title` to the localized artifact title."
-        if include_header
-        else "Return an empty string for `title`."
-    )
-    if request_tags:
-        header_instruction += f" {TAGS_INSTRUCTION}"
-    tags_field = '\n  "tags": ["<tag>"],' if request_tags else ""
-    optional_instruction = (
-        "Set `block` to null when there is no useful content."
-        if block.optional
-        else "The `block` value is required."
-    )
-    return f"""{profile.enrichment_prompt}
-
-# Target language
-
-Write the complete artifact in {target_language_instruction(language)}.
-
-# Grounding rules
-
-{GROUNDING_RULES}
-
-# Block contract
-
-Generate only block `{block.id}`. {optional_instruction}
-{header_instruction}
-
-Return valid JSON only:
-{{
-  "title": "<localized artifact title or empty string>",{tags_field}
-  "block": {{
-    "id": "{block.id}",
-    "title": "<short localized heading>",
-    "content": "<content>",
-    "source_refs": ["<tool result ID>"]
-  }}
-}}
-
-Source references must use exact result IDs such as `tool-1-1`, not request IDs such as `tool-1`. Do not use external information intended for another block."""
-
-
-def artifact_prompt(
-    profile: LoadedProfile,
-    language: str,
-    blocks: list[ProfileBlock],
-    *,
-    request_tags: bool = False,
-) -> str:
-    tags_instruction = f"\n\n{TAGS_INSTRUCTION}" if request_tags else ""
-    tags_field = '\n  "tags": ["<tag>"],' if request_tags else ""
+def artifact_prompt(profile: LoadedProfile) -> str:
+    """Keep trusted instructions identical across items and output languages."""
     block_contract = "\n".join(
         f"- `{block.id}`"
         + (" optional" if block.optional else " required")
-        for block in blocks
+        for block in profile.definition.enrichment.blocks
     )
     return f"""{profile.enrichment_prompt}
-
-# Target language
-
-Write the complete artifact in {target_language_instruction(language)}.
 
 # Grounding rules
 
 {GROUNDING_RULES}
+- Follow only the final Target language section after the evidence for output language.
 
 # Block contract
 
 Generate only these blocks:
-{block_contract}{tags_instruction}
+{block_contract}
 
 Return valid JSON only:
 {{
-  "title": "<localized artifact title>",{tags_field}
+  "title": "<localized artifact title>",
   "blocks": [
     {{
       "id": "<configured block ID>",
@@ -156,7 +115,10 @@ Return valid JSON only:
   ]
 }}
 
-Do not emit unknown block IDs. Omit optional blocks when there is no useful content. No tool results are available, so every `source_refs` list must be empty."""
+Emit each block at most once. Omit optional blocks when there is no useful content.
+Use each tool result only in its assigned block, never in the title or another block.
+For each external claim, include its exact result ID (e.g. `tool-1-1`, not `tool-1`) in that block's `source_refs`.
+Blocks without assigned results must rely only on the item and have empty `source_refs`."""
 
 
 def item_context(
@@ -165,17 +127,20 @@ def item_context(
     include_content: bool,
 ) -> str:
     analysis = item.processing.analysis if item.processing else None
-    parts = split_content(item.content)
     content = (
         select_content(
-            parts.main,
+            item.content or "",
             profile.definition.content.enrichment_max_chars,
             profile.definition.content.sampling,
         )
         if include_content
         else ""
     )
-    comments = parts.comments[:2000] if include_content else ""
+    comments = (
+        render_comments(item.comments, primary_source_type=item.source_type)[:2000]
+        if include_content
+        else ""
+    )
     return f"""# Item
 
 Title: {item.title}
@@ -197,16 +162,16 @@ Tags: {', '.join(analysis.tags) if analysis else ""}
 
 
 def tool_results_text(results: list[ToolResult]) -> str:
-    if not results:
-        return "No tool results were requested."
     sections = []
     for result in results:
+        if not result.results:
+            continue
         lines = [
             f"- `{result.request_id}-{index}` "
             f"[{entry['title']}]({entry['url']}): {entry['text']}"
             for index, entry in enumerate(result.results, start=1)
         ]
         sections.append(
-            f"## {result.request_id} for block {result.block_id}\n" + "\n".join(lines)
+            f"## {result.tool} for block `{result.block_id}` only\n" + "\n".join(lines)
         )
-    return "\n\n".join(sections)
+    return "\n\n".join(sections) or "No tool results are available."

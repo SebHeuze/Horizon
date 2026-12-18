@@ -19,7 +19,8 @@ in the runtime configuration.
 2. **Content preparation** — The profile's `content.analysis_max_chars` and
    `content.sampling` control how much article text reaches the model. Sampling
    keeps either the opening or excerpts from the beginning, middle, and end.
-   Available comments and engagement metadata are added separately.
+   Comments from the item's separate `comments` list are rendered into their
+   own prompt section, and engagement metadata is added separately.
 3. **Decision prefilter** (optional, `ai.decision.prefilter`) — The decision
    model scores the item against the same `analysis.md`; an item clearly below
    its profile threshold keeps that score and skips the next step. With

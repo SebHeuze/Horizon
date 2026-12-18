@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import re
 from typing import Annotated, Literal, Optional, List, Dict, Any, NamedTuple, Union
-from pydantic import BaseModel, ConfigDict, HttpUrl, Field, field_validator
+from pydantic import BaseModel, ConfigDict, HttpUrl, Field, field_validator, model_validator
 
 
 class SourceType(str, Enum):
@@ -17,6 +17,8 @@ class SourceType(str, Enum):
     TELEGRAM = "telegram"
     TWITTER = "twitter"
     OPENBB = "openbb"
+    # Retired: OSS Insight shut down on 2026-12-04. Kept so previously stored
+    # items with source_type="ossinsight" still deserialize.
     OSSINSIGHT = "ossinsight"
     GDELT = "gdelt"
     GOOGLE_NEWS = "google_news"
@@ -38,10 +40,13 @@ SOURCE_REGISTRY = {
     SourceType.TELEGRAM.value: SourceDefinition("telegram", item_fields=("channels",)),
     SourceType.TWITTER.value: SourceDefinition("twitter", item_fields=("users", "keywords")),
     SourceType.OPENBB.value: SourceDefinition("openbb", item_fields=("watchlists",)),
-    SourceType.OSSINSIGHT.value: SourceDefinition("ossinsight"),
     SourceType.GDELT.value: SourceDefinition("gdelt"),
     SourceType.GOOGLE_NEWS.value: SourceDefinition("google_news"),
 }
+
+# Source types that no longer have a working scraper and are excluded from
+# SOURCE_REGISTRY. Their config sections are still accepted but ignored.
+RETIRED_SOURCE_TYPES = frozenset({SourceType.OSSINSIGHT.value})
 
 ProfileRoute = Optional[Union[str, List[str]]]
 
@@ -105,6 +110,18 @@ class ProcessingResult(BaseModel):
     artifacts: Dict[str, ContentArtifact] = Field(default_factory=dict)
 
 
+class Comment(BaseModel):
+    """A community comment attached to a content item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    author: Optional[str] = None
+    score: Optional[int] = None
+    replies: Optional[int] = None
+    source_type: Optional[SourceType] = None
+
+
 class ContentItem(BaseModel):
     """Unified content item model from any source."""
 
@@ -115,6 +132,7 @@ class ContentItem(BaseModel):
     title: str
     url: HttpUrl
     content: Optional[str] = None
+    comments: List[Comment] = Field(default_factory=list)
     author: Optional[str] = None
     published_at: datetime
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -128,25 +146,33 @@ class AIProvider(str, Enum):
 
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
+    OPENAI_CHATGPT = "openai-chatgpt"
     AZURE = "azure"
     ALI = "ali"
     GEMINI = "gemini"
     DOUBAO = "doubao"
     MINIMAX = "minimax"
     DEEPSEEK = "deepseek"
+    ATLASCLOUD = "atlascloud"
     OLLAMA = "ollama"
+    LITELLM = "litellm"
 
 
 # Provider-specific defaults used by setup and provider-chain expansion.
 AI_PROVIDER_DEFAULTS = {
     AIProvider.ANTHROPIC: {
-        "model": "claude-3-5-sonnet-20241022",
+        "model": "claude-sonnet-5-5",
         "api_key_env": "ANTHROPIC_API_KEY",
         "base_url": None,
     },
     AIProvider.OPENAI: {
         "model": "gpt-4",
         "api_key_env": "OPENAI_API_KEY",
+        "base_url": None,
+    },
+    AIProvider.OPENAI_CHATGPT: {
+        "model": "",  # Selected from the signed-in account's model catalog.
+        "api_key_env": "",
         "base_url": None,
     },
     AIProvider.AZURE: {
@@ -162,7 +188,7 @@ AI_PROVIDER_DEFAULTS = {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     },
     AIProvider.GEMINI: {
-        "model": "gemini-1.5-flash",
+        "model": "gemini-3.6-flash",
         "api_key_env": "GOOGLE_API_KEY",
         "base_url": None,
     },
@@ -172,7 +198,7 @@ AI_PROVIDER_DEFAULTS = {
         "base_url": "https://ark.cn-beijing.volces.com/api/v3",
     },
     AIProvider.MINIMAX: {
-        "model": "MiniMax-M3",
+        "model": "MiniMax-M3.1-Flash",
         "api_key_env": "MINIMAX_API_KEY",
         "base_url": "https://api.minimax.io/v1",
     },
@@ -181,10 +207,23 @@ AI_PROVIDER_DEFAULTS = {
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url": "https://api.deepseek.com",
     },
+    AIProvider.ATLASCLOUD: {
+        "model": "deepseek-ai/deepseek-v4-flash",
+        "api_key_env": "ATLASCLOUD_API_KEY",
+        "base_url": "https://api.atlascloud.ai/v1",
+    },
     AIProvider.OLLAMA: {
         "model": "llama3.1",
         "api_key_env": "",
         "base_url": "http://localhost:11434/v1",
+    },
+    # The model string picks the upstream (anthropic/..., bedrock/..., vertex_ai/...).
+    # Without a base_url LiteLLM calls the provider directly with its own env
+    # vars; with one, requests go through a LiteLLM proxy.
+    AIProvider.LITELLM: {
+        "model": "openai/gpt-4.1-mini",
+        "api_key_env": "LITELLM_API_KEY",
+        "base_url": None,
     },
 }
 
@@ -227,6 +266,8 @@ class AIConfig(BaseModel):
     model: str
     base_url: Optional[str] = None
     api_key_env: str
+    chatgpt_account: Optional[str] = None
+    extra_body: Optional[Dict[str, Any]] = None
     temperature: float = 0.3
     max_tokens: int = 4096
     throttle_sec: float = 0.0
@@ -238,6 +279,30 @@ class AIConfig(BaseModel):
     api_version: Optional[str] = None
     decision: Optional[DecisionConfig] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def default_chatgpt_credentials(cls, value: Any) -> Any:
+        if isinstance(value, dict) and value.get("provider") == AIProvider.OPENAI_CHATGPT:
+            value = dict(value)
+            value.setdefault("api_key_env", "")
+        return value
+
+    @model_validator(mode="after")
+    def validate_chatgpt_settings(self) -> "AIConfig":
+        chain = [name.strip() for name in (self.provider_chain or "").split(",")]
+        if "openai-chatgpt" in chain and self.provider != AIProvider.OPENAI_CHATGPT:
+            raise ValueError("ChatGPT in provider_chain requires ai.provider=openai-chatgpt and its account-specific model")
+        if self.provider == AIProvider.OPENAI_CHATGPT:
+            if not self.model.strip():
+                raise ValueError("Choose a ChatGPT model using horizon-chatgpt models")
+            if self.base_url and self.base_url.rstrip("/") != "https://api.openai.com/v1":
+                raise ValueError("openai-chatgpt uses https://api.openai.com/v1; custom base_url is not supported")
+            if self.extra_body:
+                raise ValueError("ai.extra_body is not supported for openai-chatgpt preview requests")
+            if self.api_key_env:
+                raise ValueError("openai-chatgpt uses OAuth; leave api_key_env empty")
+        return self
+
     @field_validator("languages")
     @classmethod
     def validate_languages(cls, languages: List[str]) -> List[str]:
@@ -246,6 +311,9 @@ class AIConfig(BaseModel):
         invalid = [language for language in languages if not language_tag.fullmatch(language)]
         if invalid:
             raise ValueError(f"invalid language code: {invalid[0]!r}")
+        language_keys = [language.replace("_", "-").casefold() for language in languages]
+        if len(language_keys) != len(set(language_keys)):
+            raise ValueError("output languages must be unique")
         return languages
 
 
@@ -284,6 +352,9 @@ class HackerNewsConfig(BaseModel):
 
 class ExtractorType(str, Enum):
     TRAFILATURA = "trafilatura"
+    FIRECRAWL = "firecrawl"
+    OUTCRAWL = "outcrawl"
+    SPECSTREAM = "specstream"
 
 
 class TrafilaturaExtractorConfig(BaseModel):
@@ -292,8 +363,30 @@ class TrafilaturaExtractorConfig(BaseModel):
     favor_recall: bool = False
 
 
+class FirecrawlExtractorConfig(BaseModel):
+    type: Literal[ExtractorType.FIRECRAWL] = ExtractorType.FIRECRAWL
+    api_key_env: str = "FIRECRAWL_API_KEY"
+    only_main_content: bool = True
+
+
+class OutcrawlExtractorConfig(BaseModel):
+    type: Literal[ExtractorType.OUTCRAWL] = ExtractorType.OUTCRAWL
+    api_key_env: str = "OUTCRAWL_API_KEY"
+    only_main_content: bool = True
+
+
+class SpecStreamExtractorConfig(BaseModel):
+    type: Literal[ExtractorType.SPECSTREAM] = ExtractorType.SPECSTREAM
+    api_key_env: str = "SPECSTREAM_API_KEY"
+
+
 ExtractorConfig = Annotated[
-    Union[TrafilaturaExtractorConfig],
+    Union[
+        TrafilaturaExtractorConfig,
+        FirecrawlExtractorConfig,
+        OutcrawlExtractorConfig,
+        SpecStreamExtractorConfig,
+    ],
     Field(discriminator="type"),
 ]
 
@@ -411,7 +504,7 @@ class OpenBBConfig(BaseModel):
 
     Uses the installed `openbb` SDK to fetch news and filings for a set of
     tickers. The SDK is an optional dependency; if it is not installed the
-    scraper will no-op with a console warning rather than crash the run.
+    scraper reports a source failure while other sources can still run.
 
     Provider credentials (FMP, Benzinga, Polygon, Intrinio, Tiingo, etc.)
     are resolved by openbb from environment variables / its own user
@@ -425,14 +518,12 @@ class OpenBBConfig(BaseModel):
 
 
 class OSSInsightConfig(BaseModel):
-    """OSS Insight trending repos source configuration.
+    """Deprecated OSS Insight source configuration.
 
-    Pulls top star-gain repositories from the OSS Insight public API and
-    emits them as ContentItems. Optional `keywords` filter limits results
-    to repos whose description, repo name, or collection names contain at
-    least one of the listed substrings (case-insensitive). Leave
-    `keywords` empty to ingest everything trending in the configured
-    languages.
+    OSS Insight shut down on 2026-12-04 and api.ossinsight.io now returns
+    410 Gone. This model is kept only so existing configs containing a
+    `sources.ossinsight` section still load; the section is ignored and a
+    warning is printed when `enabled` is true.
     """
 
     enabled: bool = False
@@ -511,61 +602,17 @@ class WebhookConfig(BaseModel):
         None  # POST body: real JSON object or string with #{key} placeholders; if empty, will use GET
     )
     headers: Optional[str] = None  # Custom headers, "Key: Value" per line
-    delivery: str = "summary"  # summary, or summary_and_items
-    overview_position: str = "first"  # For summary_and_items: first, or last
-    platform: str = "generic"  # generic, feishu, lark, dingtalk, slack, discord
-    layout: str = "markdown"  # markdown, or collapsible
-    fallback_layout: str = (
+    delivery: Literal["summary", "summary_and_items"] = "summary"
+    overview_position: Literal["first", "last"] = "first"
+    platform: Literal["generic", "feishu", "lark", "dingtalk", "slack", "discord"] = "generic"
+    layout: Literal["markdown", "collapsible"] = "markdown"
+    fallback_layout: Literal["markdown", "collapsible"] = (
         "markdown"  # Layout to use when the requested layout is unsupported
     )
     languages: Optional[List[str]] = (
         None  # Optional language filter for webhook delivery; defaults to all AI languages
     )
     enabled: bool = False
-
-    @field_validator("delivery")
-    @classmethod
-    def validate_delivery(cls, v: str) -> str:
-        allowed = {"summary", "summary_and_items"}
-        if v not in allowed:
-            raise ValueError(f"webhook.delivery must be one of {allowed}, got '{v}'")
-        return v
-
-    @field_validator("platform")
-    @classmethod
-    def validate_platform(cls, v: str) -> str:
-        allowed = {"generic", "feishu", "lark", "dingtalk", "slack", "discord"}
-        if v not in allowed:
-            raise ValueError(f"webhook.platform must be one of {allowed}, got '{v}'")
-        return v
-
-    @field_validator("layout")
-    @classmethod
-    def validate_layout(cls, v: str) -> str:
-        allowed = {"markdown", "collapsible"}
-        if v not in allowed:
-            raise ValueError(f"webhook.layout must be one of {allowed}, got '{v}'")
-        return v
-
-    @field_validator("fallback_layout")
-    @classmethod
-    def validate_fallback_layout(cls, v: str) -> str:
-        allowed = {"markdown", "collapsible"}
-        if v not in allowed:
-            raise ValueError(
-                f"webhook.fallback_layout must be one of {allowed}, got '{v}'"
-            )
-        return v
-
-    @field_validator("overview_position")
-    @classmethod
-    def validate_overview_position(cls, v: str) -> str:
-        allowed = {"first", "last"}
-        if v not in allowed:
-            raise ValueError(
-                f"webhook.overview_position must be one of {allowed}, got '{v}'"
-            )
-        return v
 
 
 class WeChatConfig(BaseModel):
@@ -650,7 +697,18 @@ class CollectionConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Positivity is collection_hours(), applied once before a run. This field
+    # stores the configured number and does not check it again.
     time_window_hours: int = 24
+
+    @field_validator("time_window_hours", mode="before")
+    @classmethod
+    def reject_boolean_time_window(cls, value: Any) -> Any:
+        # Pydantic's lax int conversion accepts bool as 0/1, so reject it before
+        # collection_hours() can only see the coerced integer.
+        if isinstance(value, bool):
+            raise ValueError("time_window_hours must be an integer, not a boolean")
+        return value
 
 
 class DigestConfig(BaseModel):
@@ -660,6 +718,7 @@ class DigestConfig(BaseModel):
 
     max_items: Optional[int] = Field(default=None, gt=0)
     category_groups: Dict[str, CategoryGroupConfig] = Field(default_factory=dict)
+    group_by: Literal["category", "profile"] = "category"
     default_group: str = "other"
     default_group_limit: Optional[int] = Field(default=None, gt=0)
     profile_order: List[str] = Field(default_factory=list)

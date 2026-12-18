@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -69,85 +70,37 @@ class FakeTools:
         )
 
 
-def test_enrichment_generates_blocks_and_validated_sources():
-    responses = iter(
-        [
-            json.dumps(
-                {
-                    "tool_requests": [
-                        {
-                            "block_id": "background",
-                            "tool": "web_search",
-                            "arguments": {"query": "project architecture"},
-                            "purpose": "Explain the existing architecture",
-                        }
-                    ]
-                }
-            ),
-            json.dumps(
-                {
-                    "title": "新架構發佈",
-                    "blocks": [
-                        {
-                            "id": "summary",
-                            "title": "摘要",
-                            "content": "項目發佈了新的架構，它改變了系統設計，並採用了新的邊界。",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-            json.dumps(
-                {
-                    "title": "新架構發佈",
-                    "blocks": [
-                        {
-                            "id": "summary",
-                            "type": "section",
-                            "title": "摘要",
-                            "content": "项目发布了新的架构，它改变了系统设计，并采用了新的边界。",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "background",
-                            "type": "section",
-                            "title": "未隔离的背景",
-                            "content": "这个版本应被丢弃。",
-                            "source_refs": [],
-                        },
-                    ],
-                }
-            ),
-            json.dumps(
-                {
-                    "title": "",
-                    "block": {
-                        "id": "background",
-                        "type": "section",
-                        "title": "背景",
-                        "content": "旧架构的背景信息。",
-                        "source_refs": ["tool-1"],
-                    },
-                }
-            ),
-        ]
-    )
-    requests = []
-
-    async def complete(**kwargs):
-        requests.append(kwargs)
-        return next(responses)
-
+def run_enrichment(*responses, profile="tech-news", language="en"):
+    complete = AsyncMock(side_effect=[json.dumps(response) for response in responses])
     item = make_item()
+    item.profile = profile
+    item.processing.classification.profile = profile
     enricher = ContentEnricher(
-        SimpleNamespace(complete=complete),
-        PROFILES,
-        ["zh"],
-        tools=FakeTools(),
+        SimpleNamespace(complete=complete), PROFILES, [language], tools=FakeTools(),
     )
     asyncio.run(enricher._enrich_item(item))
+    return item.processing.artifacts[language], [call.kwargs for call in complete.await_args_list]
 
-    artifact = item.processing.artifacts["zh"]
+
+def test_enrichment_generates_blocks_and_validated_sources():
+    plan = {"tool_requests": [{
+        "block_id": "background", "tool": "web_search",
+        "arguments": {"query": "project architecture"}, "purpose": "Explain the existing architecture",
+    }]}
+    summary = {
+        "id": "summary", "title": "摘要",
+        "content": "項目發佈了新的架構，它改變了系統設計，並採用了新的邊界。",
+    }
+    background = {
+        "id": "background", "title": "背景", "content": "旧架构的背景信息。",
+        "source_refs": ["tool-1"],
+    }
+    artifact, requests = run_enrichment(
+        plan,
+        {"title": "新架構發佈", "blocks": [summary]},
+        {"title": "新架構發佈", "blocks": [summary, background]},
+        language="zh",
+    )
     assert artifact.title == "新架构发布"
     assert artifact.blocks[0].content == "项目发布了新的架构，它改变了系统设计，并采用了新的边界。"
     assert [block.id for block in artifact.blocks] == [
@@ -159,17 +112,84 @@ def test_enrichment_generates_blocks_and_validated_sources():
     assert artifact.blocks[1].primary is False
     assert artifact.blocks[-1].source_refs == ["tool-1-1"]
     assert artifact.sources[0].url == "https://docs.example.com/project"
-    assert len(requests) == 4
+    assert len(requests) == 3
     assert "explicitly mentioned in the item" in requests[0]["system"]
     assert "Treat the source item as the primary account" in requests[1]["system"]
-    assert "Simplified Chinese (language tag `zh`)" in requests[1]["system"]
-    assert "Treat the source item as the primary account" in requests[3]["system"]
-    assert "https://docs.example.com/project" not in requests[1]["user"]
-    assert "https://docs.example.com/project" in requests[3]["user"]
+    assert "Simplified Chinese (language tag `zh`)" in requests[1]["user"]
+    assert requests[2]["user"].startswith(requests[1]["user"])
+    assert "https://docs.example.com/project" in requests[1]["user"]
+    assert "missing required blocks: background" in requests[2]["user"]
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_two_tool_blocks_need_only_one_generation_per_language(empty):
+    plan = {"tool_requests": [
+        {"block_id": block, "tool": "web_search", "arguments": {"query": block}, "purpose": block}
+        for block in ("background", "impact")
+    ]}
+    entry = {"title": "Evidence", "url": "https://example.com/context", "text": "External context"}
+    tools = SimpleNamespace(names=FakeTools.names, execute=AsyncMock(side_effect=[
+        ToolResult("tool-1", "background", "web_search", [] if empty else [entry]),
+        ToolResult("tool-2", "impact", "web_search", [] if empty else [entry]),
+    ]))
+    artifact = json.dumps({"title": "Release", "blocks": [
+        {"id": "impact", "title": "Impact", "content": "Effect", "source_refs": [] if empty else ["tool-2-1"]},
+        {"id": "background", "title": "History", "content": "Context", "source_refs": [] if empty else ["tool-1-1"]},
+        {"id": "summary", "title": "News", "content": "Release"},
+    ]})
+    complete = AsyncMock(side_effect=[json.dumps(plan), artifact, artifact])
+    item = make_item()
+    enricher = ContentEnricher(SimpleNamespace(complete=complete), PROFILES, ["zh", "en"], tools=tools)
+    asyncio.run(enricher._enrich_item(item))
+
+    assert tools.execute.await_count == 2
+    assert complete.await_count == 3
+    planning, zh, en = [call.kwargs for call in complete.await_args_list]
+    assert zh["system"] == en["system"]
+    assert item.content not in zh["system"] and "External context" not in zh["system"]
+    zh_prefix, zh_target = zh["user"].rsplit("\n\n# Target language\n\n", 1)
+    en_prefix, en_target = en["user"].rsplit("\n\n# Target language\n\n", 1)
+    assert zh_prefix == en_prefix
+    assert zh_prefix.startswith(planning["user"])
+    assert "Simplified Chinese" in zh_target and "language `en`" in en_target
+    for call in complete.await_args_list[1:]:
+        user = call.kwargs["user"]
+        if empty:
+            assert "No tool results are available" in user
+        else:
+            assert "for block `background` only\n- `tool-1-1`" in user
+            assert "for block `impact` only\n- `tool-2-1`" in user
+    for language in ("zh", "en"):
+        result = item.processing.artifacts[language]
+        assert [block.id for block in result.blocks] == ["summary", "background", "impact"]
+        assert [s.id for s in result.sources] == ([] if empty else ["tool-1-1", "tool-2-1"])
+
+
+@pytest.mark.parametrize("invalid", ["tool-1-1", "tool-1", "tool-99-1"])
+def test_combined_generation_rejects_misassigned_citations_after_one_repair(invalid):
+    plan = {"tool_requests": [{
+        "block_id": "background", "tool": "web_search",
+        "arguments": {"query": "project architecture"}, "purpose": "Explain the release",
+    }]}
+    bad = json.dumps({"title": "Release", "blocks": [
+        {"id": "summary", "title": "News", "content": "Release", "source_refs": [invalid]},
+        {"id": "background", "title": "Background", "content": "Context"},
+    ]})
+    complete = AsyncMock(side_effect=[json.dumps(plan), bad, bad])
+    item = make_item()
+    enricher = ContentEnricher(SimpleNamespace(complete=complete), PROFILES, ["zh"], tools=FakeTools())
+    with pytest.raises(ValueError, match="Invalid enrichment artifact"):
+        asyncio.run(enricher._enrich_item(item))
+    assert "Block summary contains unknown source refs" in complete.await_args.kwargs["user"]
+    assert complete.await_count == 3
+    assert not item.processing.artifacts
 
 
 def test_enrichment_rejects_tool_on_unapproved_block():
+    requests = []
+
     async def complete(**kwargs):
+        requests.append(kwargs)
         return json.dumps(
             {
                 "tool_requests": [
@@ -183,15 +203,55 @@ def test_enrichment_rejects_tool_on_unapproved_block():
             }
         )
 
+    tools = SimpleNamespace(names=FakeTools.names, execute=AsyncMock())
     enricher = ContentEnricher(
         SimpleNamespace(complete=complete),
         PROFILES,
         ["zh"],
-        tools=FakeTools(),
+        tools=tools,
     )
 
-    with pytest.raises(ValueError, match="not allowed"):
+    with pytest.raises(ValueError, match="Invalid enrichment tool plan") as exc_info:
         asyncio.run(enricher._enrich_item(make_item()))
+
+    assert "not allowed for block summary" in str(exc_info.value.__cause__)
+    assert len(requests) == 2
+    assert "not allowed for block summary" in requests[1]["user"]
+    tools.execute.assert_not_awaited()
+
+
+@pytest.mark.parametrize("block_id,error", [
+    ("summary", "Tool web_search is not allowed for block summary"),
+    ("unknown", "Tool request targets unknown block: unknown"),
+])
+def test_enrichment_repairs_tool_permissions_before_executing(block_id, error):
+    allowed_request = {
+        "block_id": "background",
+        "tool": "web_search",
+        "arguments": {"query": "project architecture"},
+        "purpose": "Explain the existing architecture",
+    }
+    complete = AsyncMock(side_effect=[
+        json.dumps({"tool_requests": [
+            allowed_request,
+            {**allowed_request, "block_id": block_id},
+        ]}),
+        json.dumps({"tool_requests": [allowed_request]}),
+    ])
+    tools = FakeTools()
+    tools.execute = AsyncMock(wraps=tools.execute)
+    enricher = ContentEnricher(
+        SimpleNamespace(complete=complete), PROFILES, ["zh"], tools=tools,
+    )
+
+    results = asyncio.run(enricher._plan_and_execute_tools(make_item(), PROFILES.get("tech-news"), "Item"))
+
+    assert complete.await_count == 2
+    assert error in complete.await_args_list[1].kwargs["user"]
+    # An invalid plan must not execute even its allowed requests before correction.
+    tools.execute.assert_awaited_once()
+    assert len(results) == 1
+    assert results[0].block_id == "background"
 
 
 def test_enrichment_rejects_malformed_tool_plan():
@@ -210,216 +270,41 @@ def test_enrichment_rejects_malformed_tool_plan():
 
 
 def test_enrichment_repairs_malformed_tool_plan_once():
-    responses = iter(
-        [
-            "[]",
-            json.dumps({"tool_requests": []}),
-            json.dumps(
-                {
-                    "title": "Technical release",
-                    "blocks": [
-                        {
-                            "id": "summary",
-                            "type": "section",
-                            "title": "Summary",
-                            "content": "A complete summary.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "background",
-                            "type": "section",
-                            "title": "Background",
-                            "content": "Context for the release.",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-        ]
+    artifact, requests = run_enrichment(
+        [],
+        {"tool_requests": []},
+        {"title": "Technical release", "blocks": [
+            {"id": "summary", "title": "Summary", "content": "A complete summary."},
+            {"id": "background", "title": "Background", "content": "Context for the release."},
+        ]},
     )
-    requests = []
-
-    async def complete(**kwargs):
-        requests.append(kwargs)
-        return next(responses)
-
-    item = make_item()
-    enricher = ContentEnricher(
-        SimpleNamespace(complete=complete),
-        PROFILES,
-        ["en"],
-        tools=FakeTools(),
-    )
-
-    asyncio.run(enricher._enrich_item(item))
-
     assert len(requests) == 3
     assert all(request["temperature"] == 0 for request in requests)
-    assert requests[1]["temperature"] == 0
-    assert item.processing.artifacts["en"].blocks[0].id == "summary"
+    assert artifact.blocks[0].id == "summary"
 
 
-def test_enrichment_repairs_empty_blog_block_once():
-    responses = iter(
-        [
-            json.dumps(
-                {
-                    "title": "A technical story",
-                    "blocks": [
-                        {
-                            "id": "background",
-                            "title": " ",
-                            "content": "",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "solution",
-                            "title": "Solution and results",
-                            "content": "The author explains the implementation.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "takeaway",
-                            "title": "Takeaway",
-                            "content": "The approach is useful in bounded cases.",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-            json.dumps(
-                {
-                    "title": "A technical story",
-                    "blocks": [
-                        {
-                            "id": "background",
-                            "title": "Background",
-                            "content": "The author frames the original problem and constraints.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "solution",
-                            "title": "Solution and results",
-                            "content": "The author explains the implementation and its effects.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "takeaway",
-                            "title": "Takeaway",
-                            "content": "The approach is useful in bounded cases.",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-        ]
+@pytest.mark.parametrize("change,error", [
+    ({"title": " ", "content": ""}, "cannot be empty"),
+    ({"id": "section"}, "unknown blocks: section"),
+    ({"id": "solution"}, "duplicate block: solution"),
+], ids=["empty-block", "schema-type-as-id", "duplicate-id"])
+def test_enrichment_repairs_invalid_blog_block_once(change, error):
+    background = {"id": "background", "type": "section", "title": "Background", "content": "Constraints."}
+    others = [
+        {"id": "solution", "title": "Solution", "content": "Implementation."},
+        {"id": "takeaway", "title": "Takeaway", "content": "Limited applicability."},
+    ]
+    artifact, requests = run_enrichment(
+        {"title": "A technical story", "blocks": [{**background, **change}, *others]},
+        {"title": "A technical story", "blocks": [background, *others]},
+        profile="tech-blog",
     )
-    requests = []
-
-    async def complete(**kwargs):
-        requests.append(kwargs)
-        return next(responses)
-
-    item = make_item()
-    item.profile = "tech-blog"
-    item.processing.classification.profile = "tech-blog"
-    enricher = ContentEnricher(
-        SimpleNamespace(complete=complete),
-        PROFILES,
-        ["en"],
-        tools=FakeTools(),
-    )
-
-    asyncio.run(enricher._enrich_item(item))
-
     assert len(requests) == 2
     assert requests[1]["temperature"] == 0
     assert "corrected JSON object" in requests[1]["user"]
-    assert [
-        block.id for block in item.processing.artifacts["en"].blocks
-    ] == ["background", "solution", "takeaway"]
-    assert all(
-        not block.primary for block in item.processing.artifacts["en"].blocks
-    )
-
-
-def test_enrichment_repairs_schema_type_used_as_blog_block_id():
-    responses = iter(
-        [
-            json.dumps(
-                {
-                    "title": "A technical story",
-                    "blocks": [
-                        {
-                            "id": "section",
-                            "type": "section",
-                            "title": "Background",
-                            "content": "A complete but misidentified background block.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "solution",
-                            "title": "Solution and results",
-                            "content": "The implementation produced a measured result.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "takeaway",
-                            "title": "Takeaway",
-                            "content": "The method has a clear bounded use.",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-            json.dumps(
-                {
-                    "title": "A technical story",
-                    "blocks": [
-                        {
-                            "id": "background",
-                            "title": "Background",
-                            "content": "The corrected background and constraints.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "solution",
-                            "title": "Solution and results",
-                            "content": "The implementation produced a measured result.",
-                            "source_refs": [],
-                        },
-                        {
-                            "id": "takeaway",
-                            "title": "Takeaway",
-                            "content": "The method has a clear bounded use.",
-                            "source_refs": [],
-                        }
-                    ],
-                }
-            ),
-        ]
-    )
-    requests = []
-
-    async def complete(**kwargs):
-        requests.append(kwargs)
-        return next(responses)
-
-    item = make_item()
-    item.profile = "tech-blog"
-    item.processing.classification.profile = "tech-blog"
-    enricher = ContentEnricher(
-        SimpleNamespace(complete=complete),
-        PROFILES,
-        ["en"],
-        tools=FakeTools(),
-    )
-
-    asyncio.run(enricher._enrich_item(item))
-
-    assert len(requests) == 2
-    assert "unknown blocks: section" in requests[1]["user"]
-    assert item.processing.artifacts["en"].blocks[0].id == "background"
+    assert error in requests[1]["user"]
+    assert [block.id for block in artifact.blocks] == ["background", "solution", "takeaway"]
+    assert all(not block.primary for block in artifact.blocks)
 
 
 def test_failed_reenrichment_removes_stale_target_artifact():
@@ -553,16 +438,14 @@ def test_history_search_reuses_one_call_for_both_languages(tmp_path, monkeypatch
                  "arguments": {"query": query}, "purpose": "Find the earlier version"}
                 for query in ("Atlas preview", "Atlas batch")
             ]})
-        if "Generate only block `background`" in kwargs["system"]:
-            assert "Atlas preview requires manual batch configuration." in kwargs["user"]
-            return json.dumps({"block": {
-                "id": "background", "title": "Earlier coverage",
-                "content": "The April 1 digest covered the preview's manual batch configuration.",
-                "source_refs": ["tool-1-1"],
-            }})
-        assert "manual batch configuration" not in kwargs["user"]
+        assert "history_search for block `background` only" in kwargs["user"]
+        assert "Atlas preview requires manual batch configuration." in kwargs["user"]
         return json.dumps({"title": "Atlas release", "blocks": [{
             "id": "summary", "title": "Summary", "content": "Atlas now automates batching.",
+        }, {
+            "id": "background", "title": "Earlier coverage",
+            "content": "The April 1 digest covered the preview's manual batch configuration.",
+            "source_refs": ["tool-1-1"],
         }]})
 
     item = make_item()
@@ -573,8 +456,8 @@ def test_history_search_reuses_one_call_for_both_languages(tmp_path, monkeypatch
 
     assert len(tool_calls) == 1
     assert tool_calls[0]["current_item"] is item
-    # One existing planning call, then base and background generation per language.
-    assert len(requests) == 5
+    # One planning call, then a complete artifact per language.
+    assert len(requests) == 3
     for language in ("en", "zh"):
         artifact = item.processing.artifacts[language]
         assert artifact.sources[0].url == "https://example.com/preview"
@@ -636,7 +519,9 @@ def test_enrichment_writes_tags_when_analysis_has_none():
     asyncio.run(enricher._enrich_item(item))
 
     assert item.processing.analysis.tags == ["Kubernetes", "Helm"]
-    assert '"tags"' in requests[1]["system"]
+    # Asked for in the per-language suffix, so the cached prefix is unchanged.
+    assert "`tags`" in requests[1]["user"]
+    assert "tags" not in requests[1]["system"]
 
 
 def test_enrichment_does_not_ask_for_tags_the_analysis_already_has():
@@ -654,7 +539,7 @@ def test_enrichment_does_not_ask_for_tags_the_analysis_already_has():
     asyncio.run(enricher._enrich_item(item))
 
     assert item.processing.analysis.tags == ["systems"]
-    assert '"tags"' not in requests[1]["system"]
+    assert "`tags`" not in requests[1]["user"]
 
 
 @pytest.mark.parametrize(
@@ -681,16 +566,16 @@ def test_only_the_first_language_is_required(monkeypatch, failing, expected):
         SimpleNamespace(config=None), PROFILES, ["zh", "en"], tools=FakeTools()
     )
 
-    async def no_tools(item, profile):
+    async def no_tools(item, profile, context):
         return []
 
-    async def localized(item, profile, language, tool_results, *, request_tags):
-        if language == failing:
+    async def complete_model(model, *, system, user, **kwargs):
+        if f"`{failing}`" in user.rsplit("# Target language", 1)[1]:
             raise ValueError("invalid")
-        return ContentArtifact(language=language, title="t", blocks=[], sources=[]), []
+        return model(title="t", blocks=[])
 
     monkeypatch.setattr(enricher, "_plan_and_execute_tools", no_tools)
-    monkeypatch.setattr(enricher, "_localized_artifact", localized)
+    monkeypatch.setattr(enricher, "_complete_model", complete_model)
 
     if expected is None:
         with pytest.raises(ValueError):

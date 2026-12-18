@@ -7,14 +7,16 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 from urllib.parse import quote, urlsplit
 
-from .localization import normalize_language
+from .localization import LABELS, get_labels, normalize_language  # noqa: F401  (LABELS re-exported)
 from ..models import ContentItem
 
 
 _CJK = r"[\u4e00-\u9fff\u3400-\u4dbf]"
 _ASCII = r"[A-Za-z0-9]"
 _MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()<>#!|])")
-_MARKDOWN_BLOCK_START = re.compile(r"(?m)^( {0,3})(>|[-+] |\d+[.)] )")
+_MARKDOWN_BLOCK_START = re.compile(r"(?m)^( {0,3})(>|[-+] )")
+# A backslash before a digit is not an escape, so escape the dot instead.
+_MARKDOWN_ORDERED_START = re.compile(r"(?m)^( {0,3}\d+)(\. )")
 _URL_SAFE_CHARS = ":/?#[]@!$&'*,;=~%+"
 
 
@@ -22,7 +24,8 @@ def _escape_markdown(value: object) -> str:
     """Render untrusted text literally while retaining its readable content."""
     escaped = html.escape(str(value), quote=True)
     escaped = _MARKDOWN_SPECIAL.sub(r"\\\1", escaped)
-    return _MARKDOWN_BLOCK_START.sub(r"\1\\\2", escaped)
+    escaped = _MARKDOWN_BLOCK_START.sub(r"\1\\\2", escaped)
+    return _MARKDOWN_ORDERED_START.sub(r"\1\\\2", escaped)
 
 
 def safe_http_url(value: object) -> Optional[str]:
@@ -71,14 +74,7 @@ def source_parts(item: ContentItem, language: str) -> List[str]:
     else:
         parts.append(item.author or "unknown")
     if item.published_at:
-        if language == "zh":
-            parts.append(
-                f"{item.published_at.month}月{item.published_at.day}日 "
-                f"{item.published_at:%H:%M}"
-            )
-        else:
-            day = item.published_at.strftime("%d").lstrip("0")
-            parts.append(item.published_at.strftime(f"%b {day}, %H:%M"))
+        parts.append(get_labels(language)["published_at"].format(dt=item.published_at))
     return parts
 
 
@@ -87,50 +83,6 @@ def _pangu(text: str) -> str:
     text = re.sub(rf"({_CJK})({_ASCII})", r"\1 \2", text)
     text = re.sub(rf"({_ASCII})({_CJK})", r"\1 \2", text)
     return text
-
-
-LABELS = {
-    "en": {
-        "header": "Horizon Daily",
-        "source": "Source",
-        "background": "Background",
-        "discussion": "Discussion",
-        "references": "References",
-        "tags": "Tags",
-        "selected_items": "From {total} items, {selected} important content pieces were selected",
-        "empty_analyzed": "Analyzed {total} items, but none met the importance threshold.",
-        "empty_body": (
-            "No significant developments today. This might indicate:\n"
-            "- A quiet day in your tracked sources\n"
-            "- The AI score threshold is too high\n"
-            "- Your information sources need expansion\n\n"
-            "Consider:\n"
-            "1. Lowering the configured profile threshold\n"
-            "2. Adding more diverse information sources\n"
-            "3. Checking if the AI model is working correctly\n"
-        ),
-    },
-    "zh": {
-        "header": "Horizon 每日速递",
-        "source": "来源",
-        "background": "背景",
-        "discussion": "社区讨论",
-        "references": "参考链接",
-        "tags": "标签",
-        "selected_items": "从 {total} 条内容中筛选出 {selected} 条重要资讯。",
-        "empty_analyzed": "已分析 {total} 条内容，但没有达到重要性阈值的条目。",
-        "empty_body": (
-            "今日暂无重要动态，可能原因：\n"
-            "- 今天关注的信息源较平静\n"
-            "- AI 评分阈值设置过高\n"
-            "- 信息源种类有待扩充\n\n"
-            "建议：\n"
-            "1. 降低当前 Profile 的过滤阈值\n"
-            "2. 添加更多多样化的信息源\n"
-            "3. 检查 AI 模型是否正常工作\n"
-        ),
-    },
-}
 
 
 def display_score(score: Optional[float]) -> int | str:
@@ -274,12 +226,12 @@ class DailySummarizer:
             items: High-scoring content items (already enriched)
             date: Date string (YYYY-MM-DD)
             total_fetched: Total number of items fetched before filtering
-            language: Output language, either "en" or "zh"
+            language: Language tag for the localized output
 
         Returns:
             str: Markdown formatted summary
         """
-        labels = LABELS.get(language, LABELS["en"])
+        labels = get_labels(language)
 
         if not items:
             return self._generate_empty_summary(date, total_fetched, labels)
@@ -333,22 +285,15 @@ class DailySummarizer:
         language: str = "en",
     ) -> str:
         """Generate a compact overview for multi-message webhook delivery."""
-        labels = LABELS.get(language, LABELS["en"])
+        labels = get_labels(language)
         if not items:
             return self._generate_empty_summary(date, total_fetched, labels)
 
-        if language == "zh":
-            header = (
-                f"# {labels['header']} - {date}\n\n"
-                f"> 从 {total_fetched} 条内容中筛选出 {len(items)} 条重要资讯。\n\n"
-                "下面会按内容逐条发送详情，你可以只看感兴趣的标题。\n\n"
-            )
-        else:
-            header = (
-                f"# {labels['header']} - {date}\n\n"
-                f"> Selected {len(items)} important items from {total_fetched} fetched items.\n\n"
-                "Details will be sent item by item so you can read only the topics you care about.\n\n"
-            )
+        header = (
+            f"# {labels['header']} - {date}\n\n"
+            f"> {labels['overview_selected'].format(selected=len(items), total=total_fetched)}\n\n"
+            f"{labels['overview_details']}\n\n"
+        )
 
         sections = []
         view = self.build_view(items, language)
@@ -382,10 +327,11 @@ class DailySummarizer:
         score: float | str | None = None,
     ) -> str:
         """Generate one item message for multi-message webhook delivery."""
-        labels = LABELS.get(language, LABELS["en"])
-        prefix = f"第 {index}/{total} 条\n\n" if language == "zh" else f"Item {index}/{total}\n\n"
+        labels = get_labels(language)
+        prefix = labels["item_position"].format(index=index, total=total)
         return normalize_language(
             prefix
+            + "\n\n"
             + self._format_item(
                 item,
                 labels,

@@ -22,6 +22,7 @@ rather than process the item with all of them.
 | `tech-blog` | Engineering deep dives, tutorials, investigations, and retrospectives | Background, solution, and takeaways |
 | `finance-news` | Markets, macroeconomics, company finance, and economically material policy | Summary and background; direct impact when useful |
 | `ai-creator` | AI developments with potential for content creation | Summary; timely hooks, content angles, and community discussion when useful |
+| `flightsim-news` | Consumer flight simulation: simulators, add-ons, hardware, online networks, and their communities | Concrete changes and necessary background, with what it means for simmers and community discussion when useful |
 
 Start with a built-in profile, then adjust its prompts or blocks to match your reading needs.
 
@@ -232,7 +233,7 @@ Routing follows these rules:
 All source types support profile routing. For sources with nested entries, put
 `profile` on the item-producing configuration, such as a GitHub entry, RSS feed,
 Reddit subreddit or user, or OpenBB watchlist. Top-level single configurations,
-such as Hacker News, Twitter, OSS Insight, GDELT, and Google News, carry the
+such as Hacker News, Twitter, GDELT, and Google News, carry the
 field directly.
 
 ## Analysis
@@ -287,8 +288,17 @@ blocks with tools, the prompt asks the model to use a tool unless the source
 already provides enough evidence. A search is not guaranteed; tool failures do
 not make a required block optional.
 
-Search-backed statements cite tool results through source references. Horizon
-rejects references that were not returned by a tool call.
+For profiles with tools, Horizon plans and runs searches once per item, shared
+across languages. Each language gets one generation request for all its blocks,
+even when a search returns nothing. The model sees the combined evidence, labeled
+by destination block. It must use each result only in that block. Horizon checks
+the citation IDs against the results for that block, not the truth of the prose.
+Invalid output gets one correction attempt without repeating the searches.
+
+The profile and output contract stay in the system message. The article,
+comments and tool results form a shared user-message prefix, followed by the
+target language. This lets providers with automatic prefix caching reuse input
+across languages; cache hits and billing depend on the provider.
 
 ### Historical news search
 

@@ -8,8 +8,10 @@ import pytest
 import src.ai.analyzer as analyzer_module
 from src.ai.analyzer import ContentAnalyzer
 from src.ai.prompting.analysis import analysis_system_prompt
-from src.models import ContentArtifact, ContentItem, SourceType
+from src.models import Comment, ContentArtifact, ContentItem, SourceType, TwitterConfig
 from src.processing import ProfileRegistry
+from src.processing.content import render_comments
+from src.scrapers.twitter import TwitterScraper
 
 
 PROFILES = ProfileRegistry.load(
@@ -26,6 +28,27 @@ def _make_item(item_id: str) -> ContentItem:
         published_at=datetime(2026, 4, 26, tzinfo=timezone.utc),
         profile="tech-news",
     )
+
+
+def _capture_analysis_prompt(item: ContentItem) -> str:
+    requests = []
+
+    async def complete(**kwargs):
+        requests.append(kwargs)
+        return json.dumps(
+            {
+                "score": 8,
+                "reason": "Relevant",
+                "summary": "A useful update",
+                "tags": [],
+            }
+        )
+
+    asyncio.run(
+        ContentAnalyzer(SimpleNamespace(complete=complete), PROFILES)._analyze_item(item)
+    )
+    assert len(requests) == 1
+    return requests[0]["user"]
 
 
 def test_analyze_batch_does_not_sleep_by_default(monkeypatch):
@@ -49,8 +72,7 @@ def test_analyze_batch_does_not_sleep_by_default(monkeypatch):
 
 
 def test_analyze_batch_sleeps_between_items_when_throttle_configured(monkeypatch):
-    client = SimpleNamespace(config=SimpleNamespace(throttle_sec=1.5))
-    analyzer = ContentAnalyzer(client, PROFILES)
+    analyzer = ContentAnalyzer(SimpleNamespace(), PROFILES, throttle_sec=1.5)
     items = [_make_item("rss:test:1"), _make_item("rss:test:2"), _make_item("rss:test:3")]
     sleep_calls = []
 
@@ -70,8 +92,7 @@ def test_analyze_batch_sleeps_between_items_when_throttle_configured(monkeypatch
 
 def test_analyze_batch_concurrent_processing(monkeypatch):
     """Verify that higher concurrency allows overlapping item processing."""
-    client = SimpleNamespace(config=SimpleNamespace(analysis_concurrency=3))
-    analyzer = ContentAnalyzer(client, PROFILES)
+    analyzer = ContentAnalyzer(SimpleNamespace(), PROFILES, concurrency=3)
     items = [_make_item(f"rss:test:{i}") for i in range(5)]
     active_count = 0
     max_active = 0
@@ -93,8 +114,7 @@ def test_analyze_batch_concurrent_processing(monkeypatch):
 
 def test_analyze_batch_concurrent_preserves_order(monkeypatch):
     """Verify that analyze_batch preserves input order in results."""
-    client = SimpleNamespace(config=SimpleNamespace(analysis_concurrency=3))
-    analyzer = ContentAnalyzer(client, PROFILES)
+    analyzer = ContentAnalyzer(SimpleNamespace(), PROFILES, concurrency=3)
     items = [_make_item(f"rss:test:{i}") for i in range(5)]
 
     async def fake_analyze_item(item):
@@ -132,6 +152,43 @@ def test_analyze_item_accepts_valid_result():
     assert item.processing.analysis.reason == "Relevant"
     assert item.processing.analysis.summary == "A useful update"
     assert item.processing.analysis.tags == ["ai", "research"]
+
+
+def test_analyze_item_includes_twitter_view_count_in_prompt():
+    requests = []
+
+    async def complete(**kwargs):
+        requests.append(kwargs)
+        return json.dumps(
+            {
+                "score": 8,
+                "reason": "Relevant",
+                "summary": "A useful update",
+                "tags": [],
+            }
+        )
+
+    scraper = TwitterScraper(TwitterConfig(profile="tech-news"), http_client=None)
+    item = scraper._parse_item(
+        {
+            "id_str": "123456",
+            "created_at": "2026-04-26T12:00:00+00:00",
+            "full_text": "A useful update",
+            "user": {"screen_name": "example_user"},
+            "favorite_count": 10,
+            "view_count": 12345,
+        },
+        since=datetime(2026, 4, 26, tzinfo=timezone.utc),
+    )
+    assert item is not None
+    assert item.metadata["view_count"] == 12345
+
+    asyncio.run(
+        ContentAnalyzer(SimpleNamespace(complete=complete), PROFILES)._analyze_item(item)
+    )
+
+    assert len(requests) == 1
+    assert "Engagement: 10 likes, 12345 views" in requests[0]["user"]
 
 
 def test_reanalysis_clears_stale_artifacts():
@@ -230,6 +287,48 @@ def test_tech_blog_analysis_uses_head_middle_tail_content_sampling():
     assert "OPENING" in user_prompt
     assert "MIDDLE" in user_prompt
     assert "ENDING" in user_prompt
+
+
+def test_analysis_prompt_renders_typed_comments_and_never_splits_marker_in_body():
+    body = (
+        "Article opening\n\n--- Top Comments ---\n\n"
+        "This suffix is still the author's body."
+    )
+    comments = [
+        Comment(text="First real comment", author="alice", source_type=SourceType.HACKERNEWS),
+        Comment(text="Second real comment", author="bob", source_type=SourceType.HACKERNEWS),
+    ]
+    item = _make_item("rss:test:typed-comments")
+    item.content = body
+    item.comments = comments
+
+    user_prompt = _capture_analysis_prompt(item)
+
+    assert f"Content: {body}" in user_prompt
+    assert (
+        "Community Comments:\n"
+        + render_comments(comments, item.source_type)
+        in user_prompt
+    )
+    assert "[alice]: First real comment\n\n[bob]: Second real comment" in user_prompt
+    assert user_prompt.count("--- Top Comments ---") == 1
+    assert user_prompt.count("This suffix is still the author's body.") == 1
+
+
+def test_analysis_comment_limit_stays_1500_after_rendering():
+    item = _make_item("rss:test:long-comments")
+    item.content = "Article body"
+    comment_text = "".join(f"comment-{index:04d} " for index in range(300))
+    item.comments = [
+        Comment(text=comment_text, author="alice", source_type=SourceType.REDDIT)
+    ]
+    rendered = render_comments(item.comments, item.source_type)
+
+    user_prompt = _capture_analysis_prompt(item)
+
+    comments_section = user_prompt.split("Community Comments:\n", 1)[1]
+    assert comments_section == rendered[:1500]
+    assert len(comments_section) == 1500
 
 
 @pytest.mark.parametrize(

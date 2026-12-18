@@ -220,3 +220,12 @@ def test_one_language_per_day_is_indexed(tmp_path):
     results = search(tool, "Atlas released")
     assert [result["title"] for result in results] == ["2026-04-01 — Atlas est disponible"]
     assert len(search(tool, "Zephyr")) == 1
+
+
+def test_archived_summary_drops_line_start_escapes(tmp_path):
+    summary = "2026\\. Atlas ships.\n\\- faster"
+    (tmp_path / "horizon-2026-04-01-en.md").write_text(story("Atlas", summary), encoding="utf-8")
+
+    results = search(HistorySearchTool(tmp_path), "Atlas")
+
+    assert "2026. Atlas ships.\n- faster" in results[0]["text"]

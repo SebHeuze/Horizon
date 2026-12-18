@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, Optional
 
 # Usage recorded outside any usage_stage() block lands under this name.
@@ -83,8 +83,11 @@ def get_usage_snapshot() -> TokenUsageSnapshot:
     return TokenUsageSnapshot(
         total_input_tokens=total_in,
         total_output_tokens=total_out,
-        per_provider=dict(_provider_usage),
-        per_stage={stage: dict(usage) for stage, usage in _stage_usage.items()},
+        per_provider={provider: replace(usage) for provider, usage in _provider_usage.items()},
+        per_stage={
+            stage: {provider: replace(usage) for provider, usage in providers.items()}
+            for stage, providers in _stage_usage.items()
+        },
     )
 
 

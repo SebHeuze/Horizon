@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from rich.console import Console
 
+from ..ai.summarizer import DailySummarizer
+from ..ai.errors import AIProviderUnavailableError
+from ..collection_window import collection_hours
+from ..models import AIProvider, Config, ContentItem
+from ..orchestrator import HorizonOrchestrator
 from ..processing import ProfileRegistry
 from .errors import HorizonMcpError
 from .horizon_adapter import (
@@ -21,8 +26,7 @@ from .horizon_adapter import (
     get_source_counts,
     items_to_dicts,
     load_config,
-    load_runtime,
-    make_orchestrator,
+    load_environment,
     make_storage,
     resolve_config_path,
     resolve_horizon_path,
@@ -83,32 +87,13 @@ def _default_runs_root() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "mcp-runs"
 
 
-def _get_fetch_report(orchestrator: Any) -> dict[str, Any] | None:
-    """Return JSON-safe fetch diagnostics when supported by the runtime."""
-    report = getattr(orchestrator, "last_fetch_report", None)
-    if report is None:
-        return None
-
-    to_dict = getattr(report, "to_dict", None)
-    if isinstance(report, dict):
-        payload = report
-    elif callable(to_dict):
-        payload = to_dict()
-    elif is_dataclass(report) and not isinstance(report, type):
-        payload = asdict(cast(Any, report))
-    else:
-        payload = None
-    return payload if isinstance(payload, dict) else None
-
-
 @dataclass
 class PipelineContext:
     """Resolved execution context per call."""
 
     horizon_path: Path
     config_path: Path
-    runtime: Any
-    config: Any
+    config: Config
 
 
 class HorizonPipelineService:
@@ -247,11 +232,36 @@ class HorizonPipelineService:
             sources=sources,
         )
 
+        try:
+            self._profiles(ctx).validate_digest_references(ctx.config.digest)
+        except ValueError as exc:
+            raise HorizonMcpError(
+                code="HZ_CONFIG_INVALID",
+                message="Config references unknown processing profiles.",
+                details={"config_path": str(ctx.config_path), "error": str(exc)},
+            ) from exc
+
         warnings: list[str] = []
         missing_env: list[str] = []
+        auth_status: dict | None = None
 
         if check_env:
-            required = [ctx.config.ai.api_key_env]
+            required = []
+            if ctx.config.ai.provider == AIProvider.OPENAI_CHATGPT:
+                from ..ai.chatgpt_auth import ChatGPTAuth
+                try:
+                    auth_status = ChatGPTAuth().status(ctx.config.ai.chatgpt_account)
+                except (AIProviderUnavailableError, OSError) as exc:
+                    auth_status = {"connected": False, "plan_usage": False}
+                    warnings.append(str(exc))
+                if not auth_status["plan_usage"]:
+                    warnings.append("ChatGPT plan usage is not connected; run horizon-chatgpt login.")
+            elif ctx.config.ai.provider == AIProvider.LITELLM:
+                # Optional: without it LiteLLM uses the upstream provider's env vars.
+                if ctx.config.ai.api_key_env:
+                    required.append(ctx.config.ai.api_key_env)
+            elif ctx.config.ai.provider != AIProvider.OLLAMA:
+                required.append(ctx.config.ai.api_key_env)
             for key in required:
                 if not os.getenv(key):
                     missing_env.append(key)
@@ -276,6 +286,7 @@ class HorizonPipelineService:
                 "model": ctx.config.ai.model,
                 "languages": list(ctx.config.ai.languages),
                 "api_key_env": ctx.config.ai.api_key_env,
+                **({"auth": auth_status} if auth_status is not None else {}),
             },
             "collection": {
                 "time_window_hours": ctx.config.collection.time_window_hours,
@@ -287,6 +298,7 @@ class HorizonPipelineService:
                     key: group.model_dump(mode="json")
                     for key, group in ctx.config.digest.category_groups.items()
                 },
+                "group_by": ctx.config.digest.group_by,
                 "default_group": ctx.config.digest.default_group,
                 "default_group_limit": ctx.config.digest.default_group_limit,
             },
@@ -309,8 +321,10 @@ class HorizonPipelineService:
         config_path: str | None = None,
         sources: list[str] | None = None,
     ) -> dict[str, Any]:
-        if hours <= 0:
-            raise HorizonMcpError(code="HZ_INVALID_INPUT", message="hours must be greater than 0.")
+        try:
+            hours = collection_hours(hours)
+        except ValueError as exc:
+            raise HorizonMcpError(code="HZ_INVALID_INPUT", message=f"{exc}.") from exc
 
         ctx, selected_sources, unknown_sources = self._build_context(
             horizon_path=horizon_path,
@@ -318,22 +332,27 @@ class HorizonPipelineService:
             sources=sources,
         )
 
-        storage = make_storage(ctx.runtime, ctx.config_path)
-        profiles = self._profiles(ctx)
-        orchestrator = make_orchestrator(
-            ctx.runtime,
-            ctx.config,
-            storage,
-            console=self.console,
-            profiles=profiles,
-        )
+        orchestrator = self._orchestrator(ctx)
 
-        run_id = self.run_store.create_run(run_id)
+        try:
+            run_id = self.run_store.create_run(run_id)
+        except FileExistsError as exc:
+            raise HorizonMcpError(
+                code="HZ_RUN_ID_EXISTS",
+                message=(
+                    "The requested run_id already exists; provide a new run_id "
+                    "to start a fetch."
+                ),
+                details=(
+                    {"run_id": run_id} if run_id is not None else None
+                ),
+            ) from exc
         since = datetime.now(timezone.utc) - timedelta(hours=hours)
 
         raw_items = await orchestrator.fetch_all_sources(since)
         merged_items = orchestrator.merge_cross_source_duplicates(raw_items)
-        fetch_report = _get_fetch_report(orchestrator)
+        report = orchestrator.last_fetch_report
+        fetch_report = report.to_dict() if report is not None else None
 
         self.run_store.save_items(run_id, "raw", items_to_dicts(merged_items))
         meta_updates = {
@@ -381,6 +400,7 @@ class HorizonPipelineService:
         if not items:
             raise HorizonMcpError(code="HZ_EMPTY_INPUT", message="No items available for scoring.")
 
+        self._bind_chatgpt_account(ctx, run_id)
         orchestrator = self._orchestrator(ctx)
         scored_items = await orchestrator.analyze_items(items)
 
@@ -422,6 +442,8 @@ class HorizonPipelineService:
             config_path=config_path,
         )
 
+        if topic_dedup and len(items) > 1:
+            self._bind_chatgpt_account(ctx, run_id)
         orchestrator = self._orchestrator(ctx)
         filtering_result = await orchestrator.select_digest_items(
             items,
@@ -493,6 +515,7 @@ class HorizonPipelineService:
         if not items:
             raise HorizonMcpError(code="HZ_EMPTY_INPUT", message="No items available for enrichment.")
 
+        self._bind_chatgpt_account(ctx, run_id)
         orchestrator = self._orchestrator(ctx)
         enrichment_result = await orchestrator.enrich_items(items)
 
@@ -554,7 +577,7 @@ class HorizonPipelineService:
         total_fetched = self._total_fetched(run_id, fallback=len(items))
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        summarizer = ctx.runtime.DailySummarizer(
+        summarizer = DailySummarizer(
             profile_names=self._profiles(ctx).names,
             profile_order=ctx.config.digest.profile_order,
         )
@@ -568,7 +591,7 @@ class HorizonPipelineService:
         run_summary_path = self.run_store.save_summary(run_id, language, summary)
         published_path = None
         if save_to_horizon_data:
-            storage = make_storage(ctx.runtime, ctx.config_path)
+            storage = make_storage(ctx.config_path)
             published_path = storage.save_daily_summary(date_str, summary, language=language)
 
         summary_meta = {
@@ -675,16 +698,15 @@ class HorizonPipelineService:
         sources: list[str] | None,
     ) -> tuple[PipelineContext, list[str], list[str]]:
         resolved_horizon = resolve_horizon_path(horizon_path)
-        runtime = load_runtime(resolved_horizon)
+        load_environment(resolved_horizon)
         resolved_config = resolve_config_path(resolved_horizon, config_path)
-        config = load_config(runtime, resolved_config)
+        config = load_config(resolved_config)
         effective_config, selected_sources, unknown_sources = apply_source_filter(config, sources)
 
         return (
             PipelineContext(
                 horizon_path=resolved_horizon,
                 config_path=resolved_config,
-                runtime=runtime,
                 config=effective_config,
             ),
             selected_sources,
@@ -697,7 +719,7 @@ class HorizonPipelineService:
         stage: str,
         horizon_path: str | None,
         config_path: str | None,
-    ) -> tuple[list[Any], PipelineContext]:
+    ) -> tuple[list[ContentItem], PipelineContext]:
         ctx, _, _ = self._build_context(horizon_path=horizon_path, config_path=config_path, sources=None)
         try:
             payload = self.run_store.load_items(run_id, stage)
@@ -707,13 +729,26 @@ class HorizonPipelineService:
                 message=f"run_id={run_id} is missing stage artifact: {stage}",
                 details={"run_id": run_id, "stage": stage},
             ) from exc
-        items = dicts_to_items(ctx.runtime, payload)
+        items = dicts_to_items(payload)
         return items, ctx
 
-    def _orchestrator(self, ctx: PipelineContext) -> Any:
-        storage = make_storage(ctx.runtime, ctx.config_path)
-        return make_orchestrator(
-            ctx.runtime,
+    def _bind_chatgpt_account(self, ctx: PipelineContext, run_id: str) -> None:
+        """Persist only the selected registration ID across separate MCP stages."""
+        if ctx.config.ai.provider != AIProvider.OPENAI_CHATGPT:
+            return
+        from ..ai.chatgpt_auth import ChatGPTAuth
+        meta = self.run_store.load_meta(run_id)
+        account = meta.get("chatgpt_account") or ctx.config.ai.chatgpt_account
+        session = ChatGPTAuth().status(account)
+        if not session["plan_usage"]:
+            raise AIProviderUnavailableError("ChatGPT plan usage is not connected. Run horizon-chatgpt login.")
+        ctx.config.ai.chatgpt_account = session["client_id"]
+        if not meta.get("chatgpt_account"):
+            self.run_store.update_meta(run_id, {"chatgpt_account": session["client_id"]})
+
+    def _orchestrator(self, ctx: PipelineContext) -> HorizonOrchestrator:
+        storage = make_storage(ctx.config_path)
+        return HorizonOrchestrator(
             ctx.config,
             storage,
             console=self.console,
@@ -746,7 +781,7 @@ class HorizonPipelineService:
         )
 
     @staticmethod
-    def _score_distribution(items: list[Any]) -> dict[str, int]:
+    def _score_distribution(items: list[ContentItem]) -> dict[str, int]:
         buckets = {"unscored": 0, "0-2": 0, "3-4": 0, "5-6": 0, "7-8": 0, "9-10": 0}
         for item in items:
             analysis = item.processing.analysis if item.processing else None

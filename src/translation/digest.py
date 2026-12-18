@@ -45,7 +45,7 @@ class TranslationError(ValueError):
 
 def unescape_markdown(text: str) -> str:
     """Reverse `_escape_markdown`."""
-    text = re.sub(r"(?m)^( {0,3})\\(?=\d+[.)] )", r"\1", text)
+    text = re.sub(r"(?m)^( {0,3}\d+)\\(?=\. )", r"\1", text)
     return html.unescape(re.sub(r"\\([\\`*_{}\[\]()<>#!|+-])", r"\1", text))
 
 

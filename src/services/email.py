@@ -10,7 +10,8 @@ import ssl
 from datetime import datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import formatdate, make_msgid, parseaddr
+from email.policy import default
+from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
@@ -24,6 +25,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..ai.summarizer import DailySummarizer
 
 logger = logging.getLogger(__name__)
+
+def _search_unseen_subject(mail: imaplib.IMAP4, keyword: str):
+    """Search unread messages by subject, sending non-ASCII keywords as UTF-8."""
+    if keyword.isascii():
+        return mail.search(None, f'(UNSEEN SUBJECT "{keyword}")')
+    # imaplib encodes arguments as ASCII; other text has to go as a literal.
+    mail.literal = keyword.encode("utf-8")
+    return mail.search("UTF-8", "UNSEEN", "SUBJECT")
 
 
 class EmailManager:
@@ -48,15 +57,20 @@ class EmailManager:
         if not self.config.enabled or not self.config.imap_enabled:
             return
 
+        mail = None
+        mailbox_selected = False
         try:
             mail = imaplib.IMAP4_SSL(self.config.imap_server, self.config.imap_port)
             mail.login(self.config.email_address, self.pwd)
-            mail.select("INBOX")
+            status, _ = mail.select("INBOX")
+            mailbox_selected = status == "OK"
 
             keyword = self.config.subscribe_keyword
-            search_crit = f'(UNSEEN SUBJECT "{keyword}")'
+            status, messages = _search_unseen_subject(mail, keyword)
 
-            status, messages = mail.search(None, search_crit)
+            # Find both request types before RFC822 fetches mark overlapping matches as seen.
+            unsub_keyword = self.config.unsubscribe_keyword
+            unsub_status, unsub_messages = _search_unseen_subject(mail, unsub_keyword)
 
             if status == "OK" and messages[0]:
                 email_ids = messages[0].split()
@@ -66,7 +80,7 @@ class EmailManager:
                     _, msg_data = mail.fetch(e_id, "(RFC822)")
                     for response_part in msg_data:
                         if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1])
+                            msg = email.message_from_bytes(response_part[1], policy=default)
 
                             subject = str(msg.get("Subject") or "").strip()
                             if subject.upper() != keyword.upper():
@@ -95,20 +109,15 @@ class EmailManager:
                                     else:
                                         logger.info(f"Already subscribed: {email_addr}")
 
-            unsub_keyword = self.config.unsubscribe_keyword
-            search_crit_unsub = f'(UNSEEN SUBJECT "{unsub_keyword}")'
-
-            status, messages = mail.search(None, search_crit_unsub)
-
-            if status == "OK" and messages[0]:
-                email_ids = messages[0].split()
+            if unsub_status == "OK" and unsub_messages[0]:
+                email_ids = unsub_messages[0].split()
                 subscribers = storage_manager.load_subscribers()
 
                 for e_id in email_ids:
                     _, msg_data = mail.fetch(e_id, "(RFC822)")
                     for response_part in msg_data:
                         if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1])
+                            msg = email.message_from_bytes(response_part[1], policy=default)
 
                             subject = str(msg.get("Subject") or "").strip()
                             if subject.upper() != unsub_keyword.upper():
@@ -137,11 +146,23 @@ class EmailManager:
                                     else:
                                         logger.info(f"Not subscribed: {email_addr}")
 
-            mail.close()
-            mail.logout()
-
         except Exception as e:
             logger.error(f"Error checking subscriptions: {e}")
+        finally:
+            if mail is not None:
+                if mailbox_selected:
+                    try:
+                        mail.close()
+                    except Exception as e:
+                        logger.debug(
+                            "Could not close IMAP mailbox (%s)", type(e).__name__
+                        )
+                try:
+                    mail.logout()
+                except Exception as e:
+                    logger.debug(
+                        "Could not log out of IMAP connection (%s)", type(e).__name__
+                    )
 
     def _open_smtp(self) -> smtplib.SMTP:
         """Open an implicit TLS or STARTTLS SMTP connection."""
@@ -167,7 +188,9 @@ class EmailManager:
         # hostname.
         sender_domain = self.config.email_address.rpartition("@")[2] or None
         msg["Subject"] = subject
-        msg["From"] = f"{self.config.sender_name} <{self.config.email_address}>"
+        msg["From"] = formataddr(
+            (self.config.sender_name, self.config.email_address)
+        )
         msg["To"] = to_email
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid(domain=sender_domain)

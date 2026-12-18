@@ -11,6 +11,7 @@ SMTP/IMAP and MIME assembly.
 
 import html
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,6 +34,63 @@ logger = logging.getLogger(__name__)
 BUILTIN_EMAIL_TEMPLATES_DIR = (
     Path(__file__).resolve().parents[1] / "_builtin_email_templates"
 )
+
+# The summarizer HTML-escapes untrusted text and then Markdown-escapes it,
+# which turns "&#x27;" into "&\#x27;". These helpers undo that once for email.
+_ESCAPED_ENTITY_RE = re.compile(r"&\\#(x?[0-9A-Fa-f]+);")
+_MARKDOWN_BACKSLASH_RE = re.compile(r"\\([\\`*_{}\[\]()<>#!|+.-])")
+_LIST_ITEM = r"[ \t]*(?:\d+[.)]|[-*+])[ \t]"
+_LIST_AFTER_TEXT_RE = re.compile(rf"(?m)^((?!{_LIST_ITEM}).*\S.*)\n(?={_LIST_ITEM})")
+
+
+def _escape_email_text(value: str) -> str:
+    """Block raw HTML without escaping the summarizer's entities a second time.
+
+    Escaping < is enough to stop raw HTML. Existing entities such as &#x27;
+    are left for Markdown to pass through, and bare & is escaped by Markdown.
+    > is left alone so the app's own blockquotes still work; untrusted text
+    reaches here as &gt;, so it can't start one. Python-Markdown doesn't treat
+    \\| as an escape, so it is unescaped to avoid a stray backslash.
+    """
+    return value.replace("<", "&lt;").replace("\\|", "|")
+
+
+def _prepare_email_markdown(value: str) -> str:
+    """Make summary Markdown render cleanly, and safely, as email HTML.
+
+    Summary text is already HTML-escaped by the summarizer, so escaping it
+    again here showed entities such as &#x27; and &quot; in the email.
+    """
+    value = _ESCAPED_ENTITY_RE.sub(r"&#\1;", value)
+    # Python-Markdown needs a blank line before a list that follows text.
+    return _LIST_AFTER_TEXT_RE.sub(r"\1\n\n", _escape_email_text(value))
+
+
+class _EmailCodeInlineProcessor(markdown_lib.inlinepatterns.BacktickInlineProcessor):
+    """Decode summary text only after Markdown identifies a real code span."""
+
+    def handleMatch(self, match, data):
+        element, start, end = super().handleMatch(match, data)
+        # Read the code text from the element, not match.group(3):
+        # Python-Markdown 3.11 changed BACKTICK_RE and dropped that group.
+        if getattr(element, "tag", None) == "code" and element.text:
+            raw = (
+                element.text.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+            )
+            code = html.unescape(_MARKDOWN_BACKSLASH_RE.sub(r"\1", raw))
+            element.text = markdown_lib.util.AtomicString(markdown_lib.util.code_escape(code))
+        return element, start, end
+
+
+def _render_email_markdown(value: str) -> str:
+    parser = markdown_lib.Markdown()
+    parser.inlinePatterns.register(
+        _EmailCodeInlineProcessor(markdown_lib.inlinepatterns.BACKTICK_RE), "backtick", 190
+    )
+    return parser.convert(value)
+
 
 DEFAULT_HTML_TEMPLATE = "summary.html.j2"
 DEFAULT_TEXT_TEMPLATE = "summary.txt.j2"
@@ -161,7 +219,7 @@ def build_email_context(
     built-in template degrades to rendering `summary_html`.
     """
     cleaned = clean_app_summary_markdown(summary_md)
-    summary_html = markdown_lib.markdown(html.escape(cleaned))
+    summary_html = _render_email_markdown(_prepare_email_markdown(cleaned))
 
     labels = LABELS.get(language, LABELS["en"])
 

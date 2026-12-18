@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import List, Optional
 import httpx
 
-from .base import BaseScraper
+from .base import BaseScraper, FetchResult
 from ..models import ContentItem, SourceType, GitHubSourceConfig
 
 logger = logging.getLogger(__name__)
@@ -70,16 +70,16 @@ class GitHubScraper(BaseScraper):
             headers["Authorization"] = f"token {self.token}"
         return headers
 
-    async def fetch(self, since: datetime) -> List[ContentItem]:
+    async def fetch(self, since: datetime) -> FetchResult:
         """Fetch GitHub content items.
 
         Args:
             since: Only fetch items published after this time
 
         Returns:
-            List[ContentItem]: Fetched content items
+            FetchResult: Items and per-user/repository failures
         """
-        items = []
+        result = FetchResult()
         sources = self.config["sources"]
 
         for source in sources:
@@ -87,13 +87,13 @@ class GitHubScraper(BaseScraper):
                 continue
 
             if source.type == "user_events" and source.username:
-                user_items = await self._fetch_user_events(source, since)
-                items.extend(user_items)
+                await result.collect(source.username, self._fetch_user_events(source, since))
             elif source.type == "repo_releases" and source.owner and source.repo:
-                release_items = await self._fetch_repo_releases(source, since)
-                items.extend(release_items)
+                await result.collect(f"{source.owner}/{source.repo}", self._fetch_repo_releases(source, since))
+            else:
+                result.fail(source.username or source.repo or source.type, ValueError("Invalid GitHub source configuration"))
 
-        return items
+        return result
 
     async def _fetch_user_events(
         self,
@@ -112,33 +112,23 @@ class GitHubScraper(BaseScraper):
         url = f"{self.base_url}/users/{source.username}/events/public"
         items = []
 
-        try:
-            response = await self.client.get(url, headers=self._get_headers(), follow_redirects=True)
-            response.raise_for_status()
-            events = response.json()
+        response = await self.client.get(url, headers=self._get_headers(), follow_redirects=True)
+        response.raise_for_status()
+        events = response.json()
 
-            for event in events:
-                created_at = datetime.fromisoformat(
-                    event["created_at"].replace("Z", "+00:00")
-                )
-
-                if created_at < since:
-                    continue
-
-                # Filter interesting event types
-                event_type = event["type"]
-                if event_type not in [
-                    "PushEvent", "CreateEvent", "ReleaseEvent",
-                    "PublicEvent", "WatchEvent"
-                ]:
-                    continue
-
-                item = self._parse_event(event, source)
-                if item:
-                    items.append(item)
-
-        except httpx.HTTPError as e:
-            logger.warning("Error fetching GitHub events for %s: %s", source.username, e)
+        for event in events:
+            created_at = datetime.fromisoformat(
+                event["created_at"].replace("Z", "+00:00")
+            )
+            if created_at < since:
+                continue
+            if event["type"] not in {
+                "PushEvent", "CreateEvent", "ReleaseEvent", "PublicEvent", "WatchEvent"
+            }:
+                continue
+            item = self._parse_event(event, source)
+            if item:
+                items.append(item)
 
         return items
 
@@ -162,9 +152,17 @@ class GitHubScraper(BaseScraper):
 
         # Generate title and content based on event type
         if event_type == "PushEvent":
-            commits = event["payload"].get("commits", [])
-            title = f"{username} pushed {len(commits)} commit(s) to {repo_name}"
-            content = "\n".join([c.get("message", "") for c in commits[:3]])
+            payload = event["payload"]
+            commits = payload.get("commits") or []
+            if commits:
+                title = f"{username} pushed {len(commits)} commit(s) to {repo_name}"
+                content = "\n".join([c.get("message", "") for c in commits[:3]])
+            else:
+                # The public Events API no longer sends commits for PushEvent,
+                # so don't report "0 commit(s)".
+                ref = str(payload.get("ref") or "").removeprefix("refs/heads/")
+                title = f"{username} pushed to {repo_name}" + (f" ({ref})" if ref else "")
+                content = ""
         elif event_type == "CreateEvent":
             ref_type = event["payload"].get("ref_type", "repository")
             title = f"{username} created {ref_type} in {repo_name}"
@@ -217,52 +215,46 @@ class GitHubScraper(BaseScraper):
         url = f"{self.base_url}/repos/{owner}/{repo}/releases"
         items = []
 
-        try:
-            response = await self.client.get(url, headers=self._get_headers(), follow_redirects=True)
-            response.raise_for_status()
-            releases = response.json()
+        response = await self.client.get(url, headers=self._get_headers(), follow_redirects=True)
+        response.raise_for_status()
+        releases = response.json()
 
-            for release in releases:
-                published_at = datetime.fromisoformat(
-                    release["published_at"].replace("Z", "+00:00")
+        for release in releases:
+            # Authenticated listings can include drafts without a publication date.
+            if release.get("draft") or not release.get("published_at"):
+                continue
+            published_at = datetime.fromisoformat(
+                release["published_at"].replace("Z", "+00:00")
+            )
+            if published_at < since:
+                continue
+            if release.get("prerelease") and not source.include_prereleases:
+                logger.debug(
+                    "Skipping %s/%s pre-release %s", owner, repo, release["tag_name"]
                 )
-
-                if published_at < since:
-                    continue
-
-                if release.get("prerelease") and not source.include_prereleases:
-                    logger.debug(
-                        "Skipping %s/%s pre-release %s", owner, repo, release["tag_name"]
-                    )
-                    continue
-
-                if not keeps_release(release["tag_name"], source.release_level):
-                    logger.debug(
-                        "Skipping %s/%s %s below release_level=%s",
-                        owner, repo, release["tag_name"], source.release_level,
-                    )
-                    continue
-
-                item = ContentItem(
-                    id=self._generate_id("github", "release", str(release["id"])),
-                    source_type=SourceType.GITHUB,
-                    title=f"{owner}/{repo} released {release['tag_name']}",
-                    url=release["html_url"],
-                    content=release.get("body", ""),
-                    author=release["author"]["login"],
-                    published_at=published_at,
-                    profile=source.profile,
-                    metadata={
-                        "repo": f"{owner}/{repo}",
-                        "tag": release["tag_name"],
-                        "prerelease": release.get("prerelease", False),
-                        "category": source.category,
-                    }
+                continue
+            if not keeps_release(release["tag_name"], source.release_level):
+                logger.debug(
+                    "Skipping %s/%s %s below release_level=%s",
+                    owner, repo, release["tag_name"], source.release_level,
                 )
-                items.append(item)
-
-        except httpx.HTTPError as e:
-            logger.warning("Error fetching releases for %s/%s: %s", owner, repo, e)
+                continue
+            items.append(ContentItem(
+                id=self._generate_id("github", "release", str(release["id"])),
+                source_type=SourceType.GITHUB,
+                title=f"{owner}/{repo} released {release['tag_name']}",
+                url=release["html_url"],
+                content=release.get("body", ""),
+                author=release["author"]["login"],
+                published_at=published_at,
+                profile=source.profile,
+                metadata={
+                    "repo": f"{owner}/{repo}",
+                    "tag": release["tag_name"],
+                    "prerelease": release.get("prerelease", False),
+                    "category": source.category,
+                },
+            ))
 
         if source.collapse_releases and len(items) > 1:
             items = [self._collapse_releases(items)]

@@ -119,6 +119,21 @@ rules, and block tool permissions.
 
 Configure which AI model analyzes and enriches your content.
 
+Set `ai.languages` to `["ru"]` for Russian Markdown digests or `["en", "ru"]`
+to produce both English and Russian digests. The same language setting applies
+to the overview and individual articles in multipart Markdown webhooks, webhook
+message titles, Feishu/Lark collapsible cards, and WeChat delivery notes.
+
+Fixed interface text (headings, labels, dates, message titles) is built in for
+`en`, `zh`, and `ru`. Other language tags still get AI-generated content in that
+language, but the fixed interface text falls back to English.
+
+For eligible ChatGPT subscribers, [Sign in with ChatGPT](chatgpt.md) provides an
+optional `openai-chatgpt` provider using the official ChatGPT plan-usage flow.
+Run `uv run horizon-chatgpt login`, then select a model with
+`uv run horizon-chatgpt models`, or choose `openai-chatgpt` in `horizon-wizard`.
+This provider uses saved OAuth credentials instead of an API key.
+
 `api_key_env` is always an environment variable name, not the API key value.
 Store secrets in `.env` or your shell environment, then point `api_key_env` at
 that variable:
@@ -144,6 +159,7 @@ Common API key variable names:
 | Aliyun DashScope | `DASHSCOPE_API_KEY` |
 | Doubao | `DOUBAO_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
+| Atlas Cloud | `ATLASCLOUD_API_KEY` |
 
 **Anthropic Claude**:
 
@@ -151,12 +167,19 @@ Common API key variable names:
 {
   "ai": {
     "provider": "anthropic",
-    "model": "claude-sonnet-4.5-20250929",
+    "model": "claude-sonnet-5-5",
     "api_key_env": "ANTHROPIC_API_KEY",
     "throttle_sec": 0
   }
 }
 ```
+
+For Anthropic, Azure OpenAI, and OpenAI-compatible APIs, Horizon retries without `temperature` when the
+model explicitly rejects it, then omits it for the rest of that client's lifetime.
+This also applies to internal `temperature=0` overrides and a `temperature` field
+in `ai.extra_body`. Models that accept temperature keep the configured value.
+OpenAI-compatible and Azure clients can adapt both the token-limit parameter and
+temperature in the same call, with at most one retry per parameter.
 
 **OpenAI**:
 
@@ -203,14 +226,14 @@ Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` in your `.env`. The `mode
 
 **MiniMax**:
 
-The built-in provider defaults to `MiniMax-M3` and the global
+The built-in provider defaults to `MiniMax-M3.1-Flash` and the global
 OpenAI-compatible endpoint:
 
 ```json
 {
   "ai": {
     "provider": "minimax",
-    "model": "MiniMax-M3",
+    "model": "MiniMax-M3.1-Flash",
     "api_key_env": "MINIMAX_API_KEY",
     "base_url": "https://api.minimax.io/v1",
     "throttle_sec": 0
@@ -218,14 +241,26 @@ OpenAI-compatible endpoint:
 }
 ```
 
-Available models: `MiniMax-M3`, `MiniMax-M2.7`, `MiniMax-M2.7-highspeed`.
+Recommended models: `MiniMax-M3.1-Flash` (default), `MiniMax-M3`.
+Existing configurations and explicitly entered model IDs are left unchanged,
+including when MiniMax is the configured provider in a fallback chain. Model
+availability still depends on the configured endpoint and account.
+By default Horizon leaves thinking and reasoning effort unset, using the API
+defaults; Flash uses adaptive thinking with maximum effort. The completion
+interface is single-turn and does not expose tool conversations; to send
+provider-specific fields such as effort settings, use
+[`ai.extra_body`](#extra-request-fields).
 
 Use the endpoint for your account region and preferred compatible API:
 
 | Region | OpenAI-compatible base URL | Anthropic-compatible base URL |
 | --- | --- | --- |
 | Global | `https://api.minimax.io/v1` | `https://api.minimax.io/anthropic` |
-| China | `https://api.minimaxi.com/v1` | `https://api.minimaxi.com/anthropic` |
+| China | `https://api.minimax.cn/v1` | `https://api.minimax.cn/anthropic` |
+
+These are the current [China SDK endpoints](https://platform.minimaxi.com/docs/api-reference/text-openai-api).
+Existing custom base URLs, including previously configured regional URLs, are
+passed through unchanged.
 
 For the Anthropic-compatible API, keep `provider` set to `minimax` and pass
 the base URL directly without adding `/v1`. Horizon selects its Anthropic
@@ -236,7 +271,7 @@ request:
 {
   "ai": {
     "provider": "minimax",
-    "model": "MiniMax-M3",
+    "model": "MiniMax-M3.1-Flash",
     "api_key_env": "MINIMAX_API_KEY",
     "base_url": "https://api.minimax.io/anthropic",
     "throttle_sec": 0
@@ -258,6 +293,21 @@ request:
 ```
 
 Use the [DashScope compatible-mode](https://help.aliyun.com/zh/dashscope/developer-reference/use-dashscope-by-calling-openai-api) endpoint. Set `DASHSCOPE_API_KEY` in your `.env`. Optional: set `base_url` to override the default `https://dashscope.aliyuncs.com/compatible-mode/v1`.
+
+**Atlas Cloud** (OpenAI-compatible gateway):
+
+```json
+{
+  "ai": {
+    "provider": "atlascloud",
+    "model": "deepseek-ai/deepseek-v4-flash",
+    "api_key_env": "ATLASCLOUD_API_KEY",
+    "throttle_sec": 0
+  }
+}
+```
+
+Create a key in the [Atlas Cloud console](https://console.atlascloud.ai/api-keys) and set `ATLASCLOUD_API_KEY` in your `.env`. The default `base_url` is `https://api.atlascloud.ai/v1`. Model ids use the `vendor/model` form; list the current ones with `GET https://api.atlascloud.ai/v1/models`.
 
 **Ollama**:
 
@@ -373,6 +423,34 @@ keeps everything that produces text:
   analysis. Thresholds tuned on the main model may need adjusting: the decision
   ladder has 10 levels. Check the comparison log over a few runs before turning
   it on.
+
+### Extra request fields
+
+Some servers accept request fields that Horizon does not set itself. Use
+`ai.extra_body` to send them with every request. For example, to turn off the
+thinking phase of Qwen3-style models served by llama.cpp or vLLM, which
+otherwise return reasoning text instead of the requested JSON:
+
+```json
+{
+  "ai": {
+    "provider": "ollama",
+    "model": "qwen3",
+    "api_key_env": "",
+    "base_url": "http://127.0.0.1:8080",
+    "extra_body": {
+      "chat_template_kwargs": {"enable_thinking": false}
+    }
+  }
+}
+```
+
+- `extra_body`: Optional JSON object merged into the request body as is. Which
+  fields work depends on the server; Horizon does not validate them.
+- Supported for OpenAI-compatible, Azure OpenAI and Anthropic-compatible
+  providers. The `gemini` and `openai-chatgpt` providers reject it.
+- With `provider_chain`, it applies only to the configured `provider`, like
+  `base_url`.
 
 **Custom Base URL** (for proxies):
 
@@ -548,8 +626,8 @@ Requires an [Apify](https://apify.com) account. Set `APIFY_TOKEN` in your `.env`
 - `keywords` — independent X search queries fetched via Apify scweet `source_mode: "search"`. These search beyond the configured `users`; they do not filter those users' timelines. Playwright mode logs a warning and skips keyword fetching.
 - `fetch_limit` — in Apify mode, the requested tweet limit per actor run is `max(100, fetch_limit)`. All configured users share one profile run, and each non-empty keyword query starts a separate search run. This is not a total limit for the Twitter source.
 - `category` — optional tag for balanced digest grouping (applies to all tweets from this source)
-- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and append them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
-- `max_replies_per_tweet` — maximum reply lines to append per tweet (default: 3)
+- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and add them to each tweet's `comments` as typed entries (author, text, likes as `score`, reply count as `replies`). AI prompts render them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
+- `max_replies_per_tweet` — maximum reply comments to store per tweet (default: 3)
 - `max_tweets_to_expand` — cap on how many tweets get reply expansion per run, to control Apify credit usage (default: 10)
 - `reply_min_likes` — only include replies with at least this many likes (default: 0)
 
@@ -605,34 +683,9 @@ uv pip install --only-binary=:all: openbb openbb-benzinga
 
 OpenBB provider credentials are handled by the OpenBB SDK itself, using its own environment variables or user settings. Horizon does not pass those secrets through the active config file.
 
-### OSS Insight (Trending GitHub Repos)
+### OSS Insight (Removed)
 
-Pulls top star-gain repositories from the [OSS Insight](https://ossinsight.io) public API, which aggregates GitHub WatchEvents. Useful for surfacing repos that are gaining stars right now without needing to scrape GitHub Trending or query BigQuery.
-
-```json
-{
-  "sources": {
-    "ossinsight": {
-      "enabled": true,
-      "period": "past_24_hours",
-      "languages": ["All", "Python", "TypeScript"],
-      "keywords": [],
-      "min_stars": 10,
-      "max_items": 30,
-      "category": "oss-trending"
-    }
-  }
-}
-```
-
-- `period` — time window for star-gain ranking. Supported: `past_24_hours`, `past_28_days`. (`past_7_days` is currently broken upstream.)
-- `languages` — primary language buckets to query. Use `"All"` for the full ranking, or any GitHub language label such as `"Python"`, `"TypeScript"`, `"Rust"`, `"Jupyter Notebook"`. The scraper fans out one request per language and merges results.
-- `keywords` — optional case-insensitive substrings matched against `description`, `collection_names`, and `repo_name`. Only repos containing at least one keyword pass through. Leave empty to ingest everything trending.
-- `min_stars` — drop repos with fewer than this many stars gained in the period.
-- `max_items` — final cap after merging and sorting by `stars_gained` descending.
-- `category` — optional tag for balanced digest grouping (e.g., `"oss-trending"`)
-
-No API key is required.
+OSS Insight [shut down on December 4, 2026](https://ossinsight.io/blog/ossinsight-is-shutting-down), and `api.ossinsight.io` now returns `410 Gone`. The OSS Insight source has been removed. Existing configs that still contain a `sources.ossinsight` section continue to load, but the section is ignored; if it is enabled, Horizon prints a warning on each run. Remove the section from your config to silence it.
 
 ## Filtering
 
@@ -690,8 +743,12 @@ digest limits:
   `limit` and a non-empty `categories` list. Items within each group are kept by
   analysis score, highest first.
 - `category_groups.*.name`: Optional display name used in run logs
-- `default_group`: Group key for items whose category does not match any
-  configured group. Default is `other`.
+- `group_by`: What `category_groups` match. `"category"` (default) uses the
+  source category; `"profile"` uses the resolved processing profile, and the
+  `categories` lists then contain profile IDs.
+- `default_group`: Group key for items whose category (or profile, with
+  `group_by: "profile"`) does not match any configured group. Default is
+  `other`.
 - `default_group_limit`: Optional positive limit for unmatched items. If omitted,
   unmatched items are unlimited except for `max_items`.
 
@@ -704,14 +761,47 @@ All source types support a `category` field: `sources.rss[].category`,
 `sources.github[].category`, `sources.hackernews.category`,
 `sources.reddit.subreddits[].category`, `sources.reddit.users[].category`,
 `sources.telegram.channels[].category`, `sources.twitter.category`,
-`sources.openbb.watchlists[].category`, `sources.ossinsight.category`,
+`sources.openbb.watchlists[].category`,
 `sources.gdelt.category`, and `sources.google_news.category`.
 Sources without a category set enter the default group.
 
+With `"group_by": "profile"`, group matching uses the final resolved profile in
+`item.processing.classification.profile` instead, and each `categories` list
+contains profile IDs. This lets quotas follow the content domain rather than the
+source, for example with mixed feeds that use automatic or candidate-profile
+routing:
+
+```json
+{
+  "digest": {
+    "max_items": 18,
+    "group_by": "profile",
+    "category_groups": {
+      "tech": {
+        "name": "Technology",
+        "limit": 12,
+        "categories": ["tech-news", "tech-blog"]
+      },
+      "finance": {
+        "name": "Finance",
+        "limit": 5,
+        "categories": ["finance-news"]
+      }
+    },
+    "default_group_limit": 3
+  }
+}
+```
+
+Profiles in the same group share its limit: `tech-news` and `tech-blog` items
+together contribute at most 12 items. Profiles not listed in any group, such as
+`ai-creator`, enter the default group and its `default_group_limit`. Unknown
+profile IDs are rejected at startup and by MCP config validation.
+
 If the same category appears in multiple groups, Horizon logs a warning and uses
-the first group in configuration order. Omitting both `category_groups` and
-`max_items` disables balanced digest limits; configured profile thresholds still
-apply.
+the first group in configuration order. Omitting `category_groups`,
+`max_items`, and `default_group_limit` disables balanced digest limits;
+configured profile thresholds still apply.
 
 ## Environment Variable Substitution
 
@@ -1023,6 +1113,8 @@ With this layout, Horizon sends one interactive card containing the overview and
 ### Testing
 
 Use `horizon-webhook` to preview or send a test notification without running the full pipeline:
+
+Dry-run previews remove URL query strings and redact token-bearing Discord and Slack webhook paths.
 
 ```bash
 uv run horizon-webhook --dry-run
